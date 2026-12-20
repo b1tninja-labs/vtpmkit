@@ -1,0 +1,12 @@
+[package]
+name = "vtpmkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A software TPM 2.0 device that answers tpmkit's command stream, for virtual-TPM work with Hyper-V guests and passkey and key-attestation tests"
+readme = "../../README.md"
+publish = false # remove once the name is confirmed free: python names.py --crates vtpmkit
+
+[lints]
+workspace = true
