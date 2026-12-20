@@ -2,7 +2,7 @@
 
 Written 2026-12-20. `vtpmkit` is a Rust workspace; `PLAN.md` holds the design and the ladder, `docs/sources.md` the
 sources and what was read. Rows are `Status | Obligation | Anchor | Test`, the grammar `projecthub sync` reads for Rust
-projects. Every row is `[open]` today and no TCG document was read for this project.
+projects. Every row is `[open]` today. Rung 0 reading was done 2026-12-20 (`docs/sources.md`, "Rung 0 reading"); only the clauses listed there count as read.
 
 Status:
 
@@ -18,9 +18,9 @@ its GitHub issue, so do not reword the start of a row that has an issue; edit af
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
-| [open] | Spine: read the TCG TPM 2.0 Library parts that define the command set, state and responses, write each section and what was read into `docs/sources.md`, and fix the revision with `tpmkit`'s decision D2 (rung 0) | TCG TPM 2.0 Library Parts 1 to 4 and ISO/IEC 11889 as served by `primarysource` (unread by this project) | none: review |
-| [open] | Device object: one command buffer in, one response buffer out; a malformed or truncated buffer yields the specified error response and never a panic, shown by a fuzz-style test (rung 1) | TCG TPM 2.0 Library Parts 1 and 3 (unread) | none: not started |
-| [open] | Startup and one read-only capability query answered, with `tpmkit` as the client in the test (rung 2) | TCG TPM 2.0 Library Part 3 (unread); `tpmkit` ROADMAP rung 3 | none: not started |
+| [open] | Spine: read the TCG TPM 2.0 Library parts that define the command set, state and responses, write each section and what was read into `docs/sources.md`, and fix the revision with `tpmkit`'s decision D2 (rung 0) | `tcg` and `iso` are served (checked 2026-12-20); read: Part 3 5.1-5.4, 5.8, 5.9, 6.1, 6.2, 9.3.1 (partial), Part 1 12.2-12.4, errata 1.16 2.35, ISO 11889-3 6.2; not read: Part 2, Part 4, command tables; revision recommendation in `docs/sources.md` awaits owner D2 | none: review |
+| [open] | Device object: one command buffer in, one response buffer out; a malformed or truncated buffer yields the specified error response and never a panic, shown by a fuzz-style test (rung 1) | TCG TPM 2.0 Library Rev 01.38 Part 3 5.2 (header checks), 5.3 (mode checks), 5.8 (unmarshaling errors), 6.1 (tag), 6.2 (response codes) read 2026-12-20; Part 2 type definitions and `TPM_RC` encoding not read | none: not started |
+| [open] | Startup and one read-only capability query answered, with `tpmkit` as the client in the test (rung 2) | TCG TPM 2.0 Library Rev 01.38 Part 3 9.3.1 (to Restart; rest, command table and detailed actions not read) and Part 1 12.2 to 12.4 read 2026-12-20; `TPM2_GetCapability` not read; `tpmkit` ROADMAP rung 3 | none: not started |
 | [open] | PCR extend and read (rung 3) | TCG TPM 2.0 Library Part 3 (unread) | none: not started |
 | [open] | Sessions and authorization checked on the device side with the primitives `tpmkit` already holds (rung 4) | TCG TPM 2.0 Library Parts 1 and 3 (unread); `tpmkit` rung 4 | none: not started |
 | [open] | Key creation, load and sign, and the signature verified by code outside the device (rung 5) | TCG TPM 2.0 Library Part 3 (unread) | none: not started |
