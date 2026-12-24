@@ -1,10 +1,12 @@
 //! Values from TCG TPM 2.0 Library Rev 01.59 Part 2: command codes (Table 12), response codes (Table 16), structure tags
-//! (Table 19), startup types (Table 20), capabilities (Table 22), algorithms (Table 9) and permanent handles (Table 28).
+//! (Table 19), startup types (Table 20), capabilities (Table 22), algorithms (Table 9), permanent handles (Table 28) and session types.
 
 pub(crate) const ST_RSP_COMMAND: u16 = 0x00C4;
 pub(crate) const ST_NO_SESSIONS: u16 = 0x8001;
 pub(crate) const ST_SESSIONS: u16 = 0x8002;
 
+pub(crate) const CC_FLUSH_CONTEXT: u32 = 0x0000_0165;
+pub(crate) const CC_START_AUTH_SESSION: u32 = 0x0000_0176;
 pub(crate) const CC_STARTUP: u32 = 0x0000_0144;
 pub(crate) const CC_GET_CAPABILITY: u32 = 0x0000_017A;
 pub(crate) const CC_PCR_READ: u32 = 0x0000_017E;
@@ -14,11 +16,13 @@ pub(crate) const RC_SUCCESS: u32 = 0x000;
 pub(crate) const RC_BAD_TAG: u32 = 0x01E;
 // Format zero: `RC_VER1 + n`, and `RC_WARN + n` for the warnings.
 pub(crate) const RC_INITIALIZE: u32 = 0x100;
+pub(crate) const RC_FAILURE: u32 = 0x101;
 pub(crate) const RC_AUTH_MISSING: u32 = 0x125;
 pub(crate) const RC_COMMAND_SIZE: u32 = 0x142;
 pub(crate) const RC_COMMAND_CODE: u32 = 0x143;
 pub(crate) const RC_AUTHSIZE: u32 = 0x144;
 pub(crate) const RC_AUTH_CONTEXT: u32 = 0x145;
+pub(crate) const RC_SESSION_HANDLES: u32 = 0x905;
 pub(crate) const RC_LOCALITY: u32 = 0x907;
 pub(crate) const RC_REFERENCE_S0: u32 = 0x918;
 // Format one: `RC_FMT1 + n`, which takes the modifiers below.
@@ -28,6 +32,7 @@ pub(crate) const RC_VALUE: u32 = 0x084;
 pub(crate) const RC_HANDLE: u32 = 0x08B;
 pub(crate) const RC_NONCE: u32 = 0x08F;
 pub(crate) const RC_SIZE: u32 = 0x095;
+pub(crate) const RC_SYMMETRIC: u32 = 0x096;
 pub(crate) const RC_INSUFFICIENT: u32 = 0x09A;
 pub(crate) const RC_BAD_AUTH: u32 = 0x0A2;
 
@@ -38,6 +43,10 @@ const RC_1: u32 = 0x100;
 pub(crate) const SU_CLEAR: u16 = 0x0000;
 pub(crate) const CAP_TPM_PROPERTIES: u32 = 0x0000_0006;
 pub(crate) const ALG_SHA256: u16 = 0x000B;
+pub(crate) const ALG_NULL: u16 = 0x0010;
+pub(crate) const SE_HMAC: u8 = 0x00;
+/// `HMAC_SESSION_FIRST`: the handle of the first HMAC session.
+pub(crate) const HMAC_SESSION_FIRST: u32 = 0x0200_0000;
 pub(crate) const RH_NULL: u32 = 0x4000_0007;
 pub(crate) const RS_PW: u32 = 0x4000_0009;
 /// `TPM_HT_HMAC_SESSION` and `TPM_HT_POLICY_SESSION` (Table 27), the top octet of a session handle.

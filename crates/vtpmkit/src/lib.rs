@@ -3,6 +3,7 @@
 mod codes;
 mod device;
 mod pcr;
+mod session;
 mod wire;
 
 pub use device::Device;
