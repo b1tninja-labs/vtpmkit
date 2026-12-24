@@ -27,12 +27,26 @@ its GitHub issue, so do not reword the start of a row that has an issue; edit af
 | [open] | The device's identity states that it is virtual, and no endorsement or manufacturer value could be mistaken for a vendor's (all rungs) | `PLAN.md`, "What it must not do" | none: not started |
 | [open] | NV storage, and persistence only if D5 allows it (rung 6) | TCG TPM 2.0 Library Part 3 (unread); decision D5 | none: not started |
 
+## Planned, not started
+
+Kept here as prose, not rows. Nothing below is built, tested or claimed.
+
+The only TPM chip available for development is the one in the owner's machine (owner, 2026-12-23). Its revision has not
+been read. Support for any other hardware is planned only.
+
+- **Version 185 profile.** A second behaviour set for the device beside 01.38, for the places where they differ. See
+  D2.
+- **TPM 1.2.** An optional feature, so that `tpmkit` can be tested against 1.x behaviour without old hardware. Blocked:
+  the TPM 1.2 Main Specification is cited by served documents but was not found in the collection (searched
+  2026-12-23). A matching client feature would change `tpmkit`'s non-goal, which is `tpmkit`'s owner decision. A test
+  against this device alone would not show that a 1.2 chip works. 1.0 and 1.1 are not considered.
+
 ## Open decisions (owner)
 
 | # | Decision | Default until answered |
 |---|---|---|
 | D1 | Name: `vtpmkit` was free on crates.io on 2026-12-20; publish at all? | `publish = false` stays |
-| D2 | Which TCG revision, shared with `tpmkit`'s D2 | nothing built until answered |
+| D2 | Which TCG revision, shared with `tpmkit`'s D2. Owner, 2026-12-23: thinks both 01.38 and Version 185 should be supported; proposed 01.38 with errata 1.16 first and as default, not confirmed | nothing built until answered |
 | D3 | Path dependency on `tpmkit` for marshalling and constants, or a separate copy | no dependency |
 | D4 | Any connection to a Hyper-V guest, and by what route | none: a lab device only |
 | D5 | May the device persist state (an NV file, an endorsement seed) and where | no: memory only |
