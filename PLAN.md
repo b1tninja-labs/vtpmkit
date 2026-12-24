@@ -1,7 +1,7 @@
 # vtpmkit: a software TPM 2.0 device
 
 Status: **scaffolded 2026-12-20 at the owner's request; untiered and unsequenced; fifteen commands implemented.** The Rust
-workspace and its gates exist; rungs 1 and 2 are built, the rest of `ROADMAP.md` is `[open]`.
+workspace and its gates exist; rungs 0 to 6 are done and no row of `ROADMAP.md` is `[open]`.
 
 ## The idea
 
