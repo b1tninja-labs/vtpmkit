@@ -17,6 +17,9 @@ Superseded 2026-12-20 by the check below; the 2026-12-15 claim in `tpmkit/docs/s
   `tpm2-v184-part1`, `tpm2-v185-part1`, `tpm2-r138-errata116`, and PTP `ptp-1.04`, `-1.05`, `-1.06`, `-1.07` and
   `ptp-r43`. This agrees with `tpmkit/docs/sources.md` (25 PDFs, imported 2026-12-15), except that the revision
   tpmkit calls "01.83" appears here as `r183` and Version 184 is served as well. I did not enumerate all 25.
+  **Missed on 2026-12-20, found 2026-12-23:** Rev 01.59 is served too: `tpm2-r159-part1`, `-part2`, `-part3` (2019-11,
+  `superseded`, retrieved 2026-12-17) and `tpm2-r159-errata18` (Errata 1.8). Part 4 of 01.59 was not looked for. None of
+  their text has been read for the rungs below.
 - **ISO/IEC 11889:2015 is served**: `iso:11889-1@2015` to `iso:11889-4@2015` (`iso_docs`; Part 3 has 484 pages).
   Part 1 is marked "Corrected version".
 - **Not served here**: nothing needed for rung 0 was missing. The collections that are not served (`bbf`, `cavp`,
@@ -317,6 +320,17 @@ the owner's too. My recommendation, for the owner to accept or overturn:
 Open question for the owner, not answered here: whether the device should aim for 185 behaviour from the start,
 since a software device has no installed base on 01.38.
 
+### 01.59 and the owner's chip (2026-12-23)
+
+The chip available for development reports specification 1.59 and PC Client profile 1.05 (`tpmtool`, run by the owner).
+`ptp-1.05` section 1 requires library Rev 01.59 or later, which is consistent.
+
+**This changes the recommendation above, still not a decision:** baseline 01.59 with errata 1.8 rather than 01.38. It
+matches the only real TPM there is to compare `tpmkit` against. `tpmkit` chose 01.38 on 2026-12-15 as the version then
+available; the 01.59 files were retrieved on 2026-12-17. Before adopting it: compare 01.59 with the 01.38 clauses
+read here, since every section cited for rungs 1 to 5 is 01.38. `TPM2_SignDigest` is new in Version 185, so signing on
+this baseline is `TPM2_Sign`.
+
 ## Reading log
 
 | Date | What | Result |
@@ -326,3 +340,4 @@ since a software device has no installed base on 01.38.
 | 2026-12-20 | `tcg_read`, `iso_read`: r138 Part 3 5.1-5.4, 5.8, 5.9, 6.1, 6.2, 9.3.1 (to line 1860); r138 Part 1 12.2 to 12.4; errata 1.16 2.35; v185 Part 3 5.2, 5.3, 9.3.1 (to line 1930); ISO 11889-3 6.2 | details in "Rung 0 reading"; Tables 3 and 4 were layout text, to verify against the raw table before a test relies on them |
 | 2026-12-21 | `tcg_read`, `iso_read` (four subagents): r138 Part 2 6.6.1, Tables 13-16, 19, 68; Part 3 5.5-5.7, 9.2, 9.3 rest, 9.4, 10.1, 10.2, 30.2, Tables 3-4 raw check; Part 1 11.2, 18.1-18.8, 37.4; errata 1.16 2.6, 2.10, 2.32, 2.33, 2.36-2.38; v185 comparison; ISO 11889-2 7.6.3 | see "Further reading"; three statements of 2026-12-20 corrected |
 | 2026-12-23 | local corpus and `pdftotext -raw` (four subagents): r138 Part 2 Tables 6 to 110 as listed (16 whole), Part 3 Tables 4, 9, 10, PCR, session and key commands, Part 1 14, 17, 19, 21, 23.7, 26, 27, 37; errata 1.16; v185 counterparts in part | see "Reading for rungs 1 to 5" |
+| 2026-12-23 | `tcg_info` r159 Parts 1-3, `tcg_search` for r159 errata, `ptp-1.05` section 1; `tpmtool` output supplied by the owner | 01.59 served; see "01.59 and the owner's chip" |

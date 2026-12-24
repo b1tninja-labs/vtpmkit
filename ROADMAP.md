@@ -31,8 +31,9 @@ its GitHub issue, so do not reword the start of a row that has an issue; edit af
 
 Kept here as prose, not rows. Nothing below is built, tested or claimed.
 
-The only TPM chip available for development is the one in the owner's machine (owner, 2026-12-23). Its revision has not
-been read. Support for any other hardware is planned only.
+The only TPM chip available for development is the one in the owner's machine (owner, 2026-12-23). The owner ran
+`tpmtool getdeviceinformation` on it that day: TPM 2.0, manufacturer AMD, specification 1.59, errata date 2020-06-18, PC
+Client profile 1.05. Those are the chip's own reports; no command was sent to it for this project. Support for any other hardware is planned only.
 
 - **Version 185 profile.** A second behaviour set for the device beside 01.38, for the places where they differ. See
   D2.
@@ -46,7 +47,7 @@ been read. Support for any other hardware is planned only.
 | # | Decision | Default until answered |
 |---|---|---|
 | D1 | Name: `vtpmkit` was free on crates.io on 2026-12-20; publish at all? | `publish = false` stays |
-| D2 | Which TCG revision, shared with `tpmkit`'s D2. Owner, 2026-12-23: thinks both 01.38 and Version 185 should be supported; proposed 01.38 with errata 1.16 first and as default, not confirmed | nothing built until answered |
+| D2 | Which TCG revision, shared with `tpmkit`'s D2. Owner, 2026-12-23: thinks both 01.38 and Version 185 should be supported; proposed 01.38 with errata 1.16 first and as default, not confirmed. The owner's chip reports 01.59, which is served (`docs/sources.md`), so 01.59 with errata 1.8 is now proposed instead, also not confirmed | nothing built until answered |
 | D3 | Path dependency on `tpmkit` for marshalling and constants, or a separate copy | no dependency |
 | D4 | Any connection to a Hyper-V guest, and by what route | none: a lab device only |
 | D5 | May the device persist state (an NV file, an endorsement seed) and where | no: memory only |
