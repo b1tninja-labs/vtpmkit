@@ -103,6 +103,49 @@ fn selection(bits: [u8; 3]) -> Vec<u8> {
     p
 }
 
+/// SHA-384 of 48 zeros and 48 octets of 0x22, and that extended with the same again.
+const ONCE_384: &str = "1e22f51c704895e9cb551bb1961bac0e4cff3c0545b30525327f44c53117261c97b3a2bd3fa43c8afaaacd1311781dd5";
+const TWICE_384: &str = "667f819d41637cbfb25cc7e13a24da74e483bd464606a22e50dbca7654f45ebbd9957d90bf1c8be7bad0cbe769b65cdd";
+
+/// A digest list with an entry for each of these.
+fn digest_list(entries: &[(Alg, u8, usize)]) -> Vec<u8> {
+    let mut p = u32::try_from(entries.len()).unwrap().to_be_bytes().to_vec();
+    for (alg, octet, len) in entries {
+        p.extend_from_slice(&alg.0.to_be_bytes());
+        p.extend(std::iter::repeat_n(*octet, *len));
+    }
+    p
+}
+
+/// The returned selections, and the values, of a read of several banks.
+fn read_banks(device: &mut Device, asked: &[(Alg, [u8; 3])]) -> (Vec<(u16, [u8; 3])>, Vec<String>) {
+    let mut p = u32::try_from(asked.len()).unwrap().to_be_bytes().to_vec();
+    for (alg, bits) in asked {
+        p.extend_from_slice(&alg.0.to_be_bytes());
+        p.push(3);
+        p.extend_from_slice(bits);
+    }
+    let code = CommandCode::PCR_READ;
+    let reply = run(device, SessionsTag::NoSessions, code, &[], &[], &p).unwrap();
+    let mut r = Reader::new(&reply);
+    r.u32().unwrap();
+    let given = (0..r.u32().unwrap())
+        .map(|_| {
+            let alg = r.u16().unwrap();
+            assert_eq!(r.u8().unwrap(), 3);
+            (alg, r.bytes(3).unwrap().try_into().unwrap())
+        })
+        .collect();
+    let values = (0..r.u32().unwrap())
+        .map(|_| {
+            let n = usize::from(r.u16().unwrap());
+            hex(r.bytes(n).unwrap())
+        })
+        .collect();
+    r.finish().unwrap();
+    (given, values)
+}
+
 /// The update counter, the returned selection and the values.
 fn read(device: &mut Device, bits: [u8; 3]) -> (u32, [u8; 3], Vec<String>) {
     let code = CommandCode::PCR_READ;
@@ -215,7 +258,7 @@ fn a_refused_extend_changes_nothing() {
         (digests(Alg::SHA1), "TPM_RC_HASH"),
         (good[..good.len() - 1].to_vec(), "TPM_RC_INSUFFICIENT"),
         ([&good[..], &[0]].concat(), "TPM_RC_SIZE"),
-        (2u32.to_be_bytes().to_vec(), "TPM_RC_SIZE"),
+        (3u32.to_be_bytes().to_vec(), "TPM_RC_SIZE"),
     ] {
         let code = extend_with(&mut device, 0, password(&[]), &parameters).unwrap_err();
         assert_eq!(session(code), name);
@@ -270,4 +313,63 @@ fn every_truncation_and_single_octet_change_of_an_extend_is_answered() {
             assert!(device.execute(&changed).len() >= 10, "octet {at}");
         }
     }
+}
+
+#[test]
+fn each_bank_hashes_with_its_own_algorithm() {
+    let mut device = started();
+    let pcr0 = [(Alg::SHA384, [1, 0, 0])];
+    assert_eq!(read_banks(&mut device, &pcr0).1, ["00".repeat(48)]);
+    let both = digest_list(&[(Alg::SHA384, 0x22, 48), (Alg::SHA256, 0x11, 32)]);
+    extend_with(&mut device, 0, password(&[]), &both).unwrap();
+    // Once for each bank that changed.
+    assert_eq!(read(&mut device, [0; 3]).0, 2);
+    assert_eq!(value(&mut device, 0), ONCE);
+    assert_eq!(read_banks(&mut device, &pcr0).1, [ONCE_384]);
+    // One bank alone leaves the other as it was.
+    let only = digest_list(&[(Alg::SHA384, 0x22, 48)]);
+    extend_with(&mut device, 0, password(&[]), &only).unwrap();
+    assert_eq!(read(&mut device, [0; 3]).0, 3);
+    assert_eq!(value(&mut device, 0), ONCE);
+    assert_eq!(read_banks(&mut device, &pcr0).1, [TWICE_384]);
+}
+
+#[test]
+fn two_digests_for_one_bank_extend_it_twice_and_count_once() {
+    let mut device = started();
+    let twice = digest_list(&[(Alg::SHA256, 0x11, 32), (Alg::SHA256, 0x11, 32)]);
+    extend_with(&mut device, 0, password(&[]), &twice).unwrap();
+    assert_eq!(value(&mut device, 0), TWICE);
+    assert_eq!(read(&mut device, [0; 3]).0, 1);
+}
+
+#[test]
+fn a_bad_second_digest_leaves_the_first_bank_alone() {
+    let mut device = started();
+    let good_then_bad = digest_list(&[(Alg::SHA256, 0x11, 32), (Alg::SHA1, 0x11, 20)]);
+    let code = extend_with(&mut device, 0, password(&[]), &good_then_bad).unwrap_err();
+    assert_eq!(code.base_name(), Some("TPM_RC_HASH"));
+    assert_eq!(value(&mut device, 0), "00".repeat(32));
+}
+
+#[test]
+fn a_read_of_two_banks_shares_the_eight() {
+    let mut device = started();
+    let asked = [(Alg::SHA384, [0x3F, 0, 0]), (Alg::SHA256, [0x3F, 0, 0])];
+    let (given, values) = read_banks(&mut device, &asked);
+    assert_eq!(
+        given,
+        [(Alg::SHA384.0, [0x3F, 0, 0]), (Alg::SHA256.0, [0x03, 0, 0])]
+    );
+    let lengths: Vec<_> = values.iter().map(String::len).collect();
+    assert_eq!(lengths, [96, 96, 96, 96, 96, 96, 64, 64]);
+    // A bank that gives nothing is still named.
+    let asked = [(Alg::SHA256, [0xFF, 0, 0]), (Alg::SHA384, [0x01, 0, 0])];
+    assert_eq!(
+        read_banks(&mut device, &asked).0[1],
+        (Alg::SHA384.0, [0, 0, 0])
+    );
+    // The bank's reset value is as long as its digest.
+    let (_, values) = read_banks(&mut device, &[(Alg::SHA384, [0, 0, 0x02])]);
+    assert_eq!(values, ["ff".repeat(48)]);
 }

@@ -14,7 +14,7 @@
 //! - A session only authorizes `TPM2_PCR_Extend`: elsewhere a sessions tag is refused with `TPM_RC_AUTH_CONTEXT`,
 //!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
 //!   SHA-256 only; there are no policy sessions and no parameter encryption (see `session.rs`).
-//! - One PCR bank, SHA-256, although PTP 1.05 also requires SHA-384.
+//! - PCR banks cannot be reallocated, and `TPM2_PCR_Reset` and `TPM2_PCR_Event` are not implemented.
 //! - `TPM2_Shutdown` is not implemented, so `Startup(STATE)` never has a saved state and is always refused.
 //! - `TPM2_GetCapability` answers `TPM_CAP_TPM_PROPERTIES` only, with a few properties; other categories are refused
 //!   with `TPM_RC_VALUE`.

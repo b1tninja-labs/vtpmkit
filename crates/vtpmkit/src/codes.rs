@@ -43,6 +43,7 @@ const RC_1: u32 = 0x100;
 pub(crate) const SU_CLEAR: u16 = 0x0000;
 pub(crate) const CAP_TPM_PROPERTIES: u32 = 0x0000_0006;
 pub(crate) const ALG_SHA256: u16 = 0x000B;
+pub(crate) const ALG_SHA384: u16 = 0x000C;
 pub(crate) const ALG_NULL: u16 = 0x0010;
 pub(crate) const SE_HMAC: u8 = 0x00;
 /// `HMAC_SESSION_FIRST`: the handle of the first HMAC session.
