@@ -2,7 +2,7 @@
 
 Written 2026-12-20. `vtpmkit` is a Rust workspace; `PLAN.md` holds the design and the ladder, `docs/sources.md` the
 sources and what was read. Rows are `Status | Obligation | Anchor | Test`, the grammar `projecthub sync` reads for Rust
-projects. Every row is `[open]` today. Rung 0 reading was done 2026-12-20 (`docs/sources.md`, "Rung 0 reading"); only the clauses listed there count as read.
+projects. Every row is `[open]` today. Source reading was done 2026-12-20 to 23 (`docs/sources.md`); only the sections listed there count as read.
 
 Status:
 
@@ -18,12 +18,12 @@ its GitHub issue, so do not reword the start of a row that has an issue; edit af
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
-| [open] | Spine: read the TCG TPM 2.0 Library parts that define the command set, state and responses, write each section and what was read into `docs/sources.md`, and fix the revision with `tpmkit`'s decision D2 (rung 0) | `tcg` and `iso` are served (checked 2026-12-20); read 2026-12-20 and 21: the sections logged in `docs/sources.md`; not read: most of Part 2, Part 4, most command tables; revision recommendation in `docs/sources.md` awaits owner D2 | none: review |
-| [open] | Device object: one command buffer in, one response buffer out; a malformed or truncated buffer yields the specified error response and never a panic, shown by a fuzz-style test (rung 1) | TCG TPM 2.0 Library Rev 01.38 Part 3 5.2 (header checks), 5.3 (mode checks), 5.8 (unmarshaling errors), 6.1 (tag), 6.2 (response codes), Part 1 18, Part 2 6.6.1 and Tables 13-15, 19 read 2026-12-20 and 21; most Part 2 type definitions and `TPM_RC` values not read raw | none: not started |
-| [open] | Startup and one read-only capability query answered, with `tpmkit` as the client in the test (rung 2) | TCG TPM 2.0 Library Rev 01.38 Part 3 9.2, 9.3, 30.2 and Part 1 12.2 to 12.4 read 2026-12-20 and 21; Part 2 capability types not read; `tpmkit` ROADMAP rung 3 | none: not started |
-| [open] | PCR extend and read (rung 3) | TCG TPM 2.0 Library Part 3 (unread) | none: not started |
-| [open] | Sessions and authorization checked on the device side with the primitives `tpmkit` already holds (rung 4) | TCG TPM 2.0 Library Rev 01.38 Part 3 5.5 to 5.7 and Part 1 18 read 2026-12-21; Part 1 19 and 21 unread; `tpmkit` rung 4 | none: not started |
-| [open] | Key creation, load and sign, and the signature verified by code outside the device (rung 5) | TCG TPM 2.0 Library Part 3 (unread) | none: not started |
+| [open] | Spine: read the TCG TPM 2.0 Library parts that define the command set, state and responses, write each section and what was read into `docs/sources.md`, and fix the revision with `tpmkit`'s decision D2 (rung 0) | `tcg` and `iso` are served (checked 2026-12-20); read 2026-12-20 to 23: the sections logged in `docs/sources.md`; not read: most of Part 2, Part 4, most command tables; revision recommendation in `docs/sources.md` awaits owner D2 | none: review |
+| [open] | Device object: one command buffer in, one response buffer out; a malformed or truncated buffer yields the specified error response and never a panic, shown by a fuzz-style test (rung 1) | TCG TPM 2.0 Library Rev 01.38 Part 3 5.2 (header checks), 5.3 (mode checks), 5.8 (unmarshaling errors), 6.1 (tag), 6.2 (response codes), Part 1 18, Part 2 6.6.1 and Tables 13-15, 19 read 2026-12-20 and 21; `TPM_RC` values (Part 2 Table 16) read 2026-12-23; most Part 2 type definitions not read | none: not started |
+| [open] | Startup and one read-only capability query answered, with `tpmkit` as the client in the test (rung 2) | TCG TPM 2.0 Library Rev 01.38 Part 3 9.2, 9.3, 30.2 and Part 1 12.2 to 12.4 read 2026-12-20 and 21; Part 2 capability types (Tables 20, 22, 23, 39, 94, 105, 109, 110) read 2026-12-23; `tpmkit` ROADMAP rung 3 | none: not started |
+| [open] | PCR extend and read (rung 3) | TCG TPM 2.0 Library Rev 01.38 Part 1 17, Part 3 22 (extend, read, reset), Part 2 PCR types, errata 1.16 2.27, 2.32 read 2026-12-23; PCR count, banks and defaults are platform choices, not made | none: not started |
+| [open] | Sessions and authorization checked on the device side with the primitives `tpmkit` already holds (rung 4) | TCG TPM 2.0 Library Rev 01.38 Part 3 5.5 to 5.7 and Part 1 18 read 2026-12-21; Part 3 11.1, Part 1 19 (19.7 sampled) and 21 read 2026-12-23; `tpmkit` rung 4 | none: not started |
+| [open] | Key creation, load and sign, and the signature verified by code outside the device (rung 5) | TCG TPM 2.0 Library Rev 01.38 Part 3 12.1, 12.2, 12.4, 20.2, 24.1, Part 1 14, 23.7, 26 read 2026-12-23; Part 2 key structures not read; decisions D2, D5 | none: not started |
 | [open] | The device's identity states that it is virtual, and no endorsement or manufacturer value could be mistaken for a vendor's (all rungs) | `PLAN.md`, "What it must not do" | none: not started |
 | [open] | NV storage, and persistence only if D5 allows it (rung 6) | TCG TPM 2.0 Library Part 3 (unread); decision D5 | none: not started |
 

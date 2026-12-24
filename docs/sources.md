@@ -92,8 +92,7 @@ is unchanged, with the single exception that dictionary-attack logic may change 
 lists command-independent codes with their meaning: `TPM_RC_CANCELED`, `CONTEXT_GAP`, `LOCKOUT` (DA lockout),
 `MEMORY`, `NV_RATE`, `NV_UNAVAILABLE`, `OBJECT_HANDLES`, `OBJECT_MEMORY`, `REFERENCE_Hx`, `REFERENCE_Sx`, `RETRY`,
 `SESSION_HANDLES`, `SESSION_MEMORY`, `SUCCESS`, `TESTING`, `YIELDED`. `TPM_RC_SUCCESS` says anything else is a
-10-octet error response. Raw-checked 2026-12-21 from `CANCELED` through `REFERENCE_Hx`; the rows after that were read
-only as layout text (lines 1596-1636), so verify those before a test asserts on a pairing. Errata 1.16 section 2.37.3
+10-octet error response. Every row was raw-checked (2026-12-21 and 23, pp. 14-16) and the pairing holds. Errata 1.16 section 2.37.3
 confirms that a DA lockout refusal is `TPM_RC_LOCKOUT`.
 
 **Part 1 12.2 Basic TPM Operational States** (lines 3941-4100). Power-off; Initialization on `_TPM_Init` (for a
@@ -143,9 +142,8 @@ or a handle position, or a session position offset from the handles. Only format
 **Part 2 Table 19** (raw, lines 3388-3427) and **Table 68** (layout, lines 5929-5944). The structure tag is a `UINT16`; a
 command tag may be only no-sessions or sessions, and the failure code of that type is `TPM_RC_BAD_TAG`.
 
-**Part 2 Table 16** (response-code values): only its first page was reachable as raw text. The other values were paired
-by position from ISO/IEC 11889-2:2015 7.6.3, which is not a raw 01.38 reading. No value is copied here; check the
-01.38 PDF page before a test asserts one.
+**Part 2 Table 16** (response-code values, pp. 38-42): the whole table was read raw on 2026-12-23. No value is copied
+here; a test cites the table and page for the values it asserts.
 
 **Conflict inside 01.38, open.** For an unrecognised command tag, Part 3 6.1 gives the TPM 1.2 compatible answer with
 `TPM_RC_BAD_TAG`; Part 2 6.6.1 (lines 2768-2772) allows that only for a TPM with 1.2 compatibility and otherwise gives
@@ -203,8 +201,9 @@ are never saved. A later command may nullify the shutdown.
 
 **Part 3 30.2 `TPM2_GetCapability`** (lines 10729-10956; Tables 201 and 202 raw). The caller names a category, a first
 property and a maximum count; the TPM may return fewer and says whether more remain. In Failure mode only the
-properties listed in Part 1 12.4 are answered. The table of categories and return types (lines 10800-10827) was
-scrambled layout text and is not verified. The response's data structure is in Part 2 and was not read.
+properties listed in Part 1 12.4 are answered. The table of categories and return types (p. 342) agrees with Part 2
+Table 22 on category, property type and return type (raw, 2026-12-23); Part 3 spells the ECC-curve category slightly
+differently from Part 2.
 
 ### Version 185 against 01.38 with errata 1.16
 
@@ -221,13 +220,80 @@ With errata 1.16 applied, the NV lock codes, the time reset and nullProof/nullSe
 (otherwise), 5.8, 5.9, 6.2 and Part 1 operational states, self-test and Failure mode read the same in meaning; parts of
 those tables were compared only as layout text. Not compared: 5.5 to 5.7, Part 2, 9.4, 10 and `TPM2_GetCapability`.
 
+## Reading for rungs 1 to 5 (2026-12-23)
+
+Four subagents. The `tcg_*` tools were not offered to them, so they read the pinned local copy: extracted text under
+`D:\reference\tcg\corpus` (line numbers are file lines, which matched `tcg_read` numbering where compared) and
+`pdftotext -raw` of the PDFs in `D:\reference\tcg\raw` (cited by table and page). PDF hashes were not re-checked and no
+page image was viewed. Paraphrased; Rev 01.38 unless another revision is named.
+
+### Capability and self-test types (rung 2)
+
+- **Part 2 Tables 20, 22, 23, 39** (`TPM_SU`, `TPM_CAP`, `TPM_PT`, `TPMI_YES_NO`, raw): the constants a capability
+  answer and Startup are built from. `TPM_PT` has a fixed group and a variable group.
+- **Part 2 Tables 94, 105, 109, 110** and clause 10.10 (p. 105): a tagged property is a property and a 32-bit value; the
+  list is a count and entries, capped by the maximum capability buffer; capability data is the category then a union,
+  which has no arm for the vendor category.
+- **Part 2 unmarshaling** (p. 21): an error returns a code with no command processing; a type's table may name the code.
+- **Part 3 Tables 9 and 10** (`TPM2_SelfTest`, p. 31, raw): one yes/no parameter; header-only response.
+- **Errata 1.16:** 2.24 replaces the specification year and day of year that a device reports (Part 2 Table 6), 2.22 and
+  2.28 change the meaning of two other properties.
+
+### PCRs (rung 3)
+
+- **Part 1 17** (lines 5290-5630): extend hashes the old value with the new digest in the bank of its algorithm. A
+  selection is a list of hash algorithm and bit array. A read may return fewer digests than selected and says which.
+  Default values, reset localities and which PCRs survive Resume are platform attributes, and a virtual TPM may choose
+  its own.
+- **Part 3 22** (Tables 103, 104, 107, 108, 115, 116): extend and reset need the sessions tag and authorization of the
+  PCR (extend also accepts the null handle and then does nothing); read needs none. Extend returns only the header and
+  session area; read returns an update counter, the selection returned and the digests. Reset of a disallowed PCR is
+  `TPM_RC_LOCALITY`.
+- **Part 2 Tables 44, 72, 73, 85, 86, 101 to 103:** the handle, digest, selection and list types; one read returns at
+  most eight digests.
+- **Errata 1.16:** 2.32, the update counter rises once per bank on extend and once on reset; 2.27, a new PCR allocation
+  takes effect at `_TPM_Init`.
+- **Version 185:** no difference in meaning seen for extend, read, reset and their types (layout text).
+- **Not decided:** how many PCRs, which banks, defaults and reset localities. The PC Client profile was not read.
+
+### Authorization (rung 4)
+
+- **Part 1 19.1 to 19.6** (lines 6359-7378): password, HMAC and policy authorization; nonce size rules; the session key
+  (KDFa over the bind authValue and salt, empty when both handles are null); the authorization HMAC, its nonce order in
+  each direction, the bound-session rule and the case where an empty hmac is allowed.
+- **Part 1 19.7** (sampled: lines 7429-7628, 7755-7994) and **19.8** (lines 8295-8495): policy context values;
+  dictionary-attack state, `TPM_RC_LOCKOUT`, and counted against uncounted failures.
+- **Part 1 21.1 to 21.3** (lines 8685-8806): only the first parameter is encrypted, by XOR or CFB.
+- **Part 3 11.1 `TPM2_StartAuthSession`** (lines 2263-2441): handles, parameters, response and its failure codes.
+- **Errata 1.16:** 2.5, 2.6, 2.21 (the salt is asymmetric only), 2.36, 2.37.2, 2.37.3.
+- **Version 185:** `StartAuthSession` requires the `decrypt` attribute on the salt key (`TPM_RC_ATTRIBUTES`); which
+  policy sessions use the authValue in the HMAC and in encryption is spelled out.
+- **To settle before rung 4:** 01.38 equation 28 and its own note (line 6798) disagree on the authValue for a salted and
+  bound policy session (follow the note, as 185 does); Part 1 19.8.3 names `TPM_RC_POLICY` where Part 3 5.6 names
+  `TPM_RC_POLICY_FAIL`; a password session's `continueSession` is described both as ignored and as the only settable bit.
+
+### Keys (rung 5)
+
+- **Part 3 12.1, 12.2, 12.4, 20.2, 24.1** (Create, Load, ReadPublic, Sign, CreatePrimary; Tables 19 to 22, 25, 26, 99,
+  100, 157, 158, raw): the same template, data and seed must give the same primary object; Create returns the private
+  area to the caller and leaves nothing loaded; Load checks integrity before decrypting.
+- **Part 1 14.3, 14.4, 23.7, 26.4 to 26.7, 27.6, 27.7.5, 37.3, 37.5:** seeds, proofs, the protected private area and
+  persistence. Primary-key generation is a vendor choice, so a test must not expect another TPM's public key for the
+  same seed.
+- **Errata 1.16:** 2.3, 2.12, 2.15 (seed and proof sizes), 2.18, 2.31; 2.29, 2.39 and 2.42 seen by title only.
+- **Version 185:** `TPM2_Sign` is deprecated in favour of `TPM2_SignDigest`, and some key attribute combinations are
+  deprecated.
+- **For D5 (not answered):** the specification expects seeds to persist. A memory-only device makes new ones at each
+  start, so primary keys change and a saved private blob no longer loads after a restart.
+
 ## Not read, with the reason
 
-- Part 2 structures, constants and capability types other than the above; `tpmkit` has read some for its own constants.
-  Each rung reads what it builds from.
-- Part 1 clause 17 (PCR), 19 (authorization detail), 21 (parameter encryption), 36.2 (time): later rungs.
-- Part 3 command tables and detailed actions other than those named; Part 3 10.3, 10.4.
-- Part 4 supporting routines: not opened.
+- Part 2 structures other than those above, including templates, object attributes, signature schemes and tickets;
+  `tpmkit` has read some for its own constants. Each rung reads what it builds from.
+- Part 1 22 (protection keys), 36.2 (time), the parts of 19.7 not sampled, 23.1 to 23.6, most of 27.
+- Part 3 detailed actions (reference code) other than Startup, Shutdown and capability samples; `EvictControl`,
+  `FlushContext`, 10.3, 10.4, policy and NV commands.
+- Part 4 supporting routines; the PC Client profile.
 - ISO/IEC 11889: only Part 3 6.2 and Part 2 7.6.3 were read. The relationship of the ISO text to any TCG revision was
   not established.
 
@@ -245,7 +311,8 @@ the owner's too. My recommendation, for the owner to accept or overturn:
    The device then reports what it implements through its own capability answers and never claims a revision it was not
    tested against.
 3. **Revisit at rung 3 or 5**, before the first command whose behaviour changed (the Startup lists above, and
-   `tpmkit` notes `TPM2_Sign` deprecated in 185).
+   `TPM2_Sign`, deprecated in 185). A 01.38 device that offers `TPM2_Sign` still offers a command 185 defines; a 185
+   baseline would need `TPM2_SignDigest` here and in `tpmkit`.
 
 Open question for the owner, not answered here: whether the device should aim for 185 behaviour from the start,
 since a software device has no installed base on 01.38.
@@ -258,3 +325,4 @@ since a software device has no installed base on 01.38.
 | 2026-12-20 | `primarysource_collections`, `iso_docs`, `tcg_info`, `tcg_search`, `iso_outline` | tcg and iso served; see "What is served" |
 | 2026-12-20 | `tcg_read`, `iso_read`: r138 Part 3 5.1-5.4, 5.8, 5.9, 6.1, 6.2, 9.3.1 (to line 1860); r138 Part 1 12.2 to 12.4; errata 1.16 2.35; v185 Part 3 5.2, 5.3, 9.3.1 (to line 1930); ISO 11889-3 6.2 | details in "Rung 0 reading"; Tables 3 and 4 were layout text, to verify against the raw table before a test relies on them |
 | 2026-12-21 | `tcg_read`, `iso_read` (four subagents): r138 Part 2 6.6.1, Tables 13-16, 19, 68; Part 3 5.5-5.7, 9.2, 9.3 rest, 9.4, 10.1, 10.2, 30.2, Tables 3-4 raw check; Part 1 11.2, 18.1-18.8, 37.4; errata 1.16 2.6, 2.10, 2.32, 2.33, 2.36-2.38; v185 comparison; ISO 11889-2 7.6.3 | see "Further reading"; three statements of 2026-12-20 corrected |
+| 2026-12-23 | local corpus and `pdftotext -raw` (four subagents): r138 Part 2 Tables 6 to 110 as listed (16 whole), Part 3 Tables 4, 9, 10, PCR, session and key commands, Part 1 14, 17, 19, 21, 23.7, 26, 27, 37; errata 1.16; v185 counterparts in part | see "Reading for rungs 1 to 5" |
