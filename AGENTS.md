@@ -24,7 +24,7 @@ Run these from this directory; all four must pass before a change is done.
 ## This project
 
 `PLAN.md` is the design and the ladder, `ROADMAP.md` the obligation matrix and the open owner decisions, `docs/sources.md`
-the sources and what was read. Scaffolded 2026-12-20 at the owner's request; no TPM command is implemented. It is the device end
+the sources and what was read. Scaffolded 2026-12-20 at the owner's request; two TPM commands are implemented. It is the device end
 of `tpmkit`'s wire, not a second client.
 
 - No command code, handle, structure layout or algorithm identifier from memory. Read it, cite it in `docs/sources.md`.

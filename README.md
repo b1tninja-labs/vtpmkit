@@ -2,8 +2,8 @@
 
 A software TPM 2.0 device that answers tpmkit's command stream, for virtual-TPM work with Hyper-V guests and passkey and key-attestation tests
 
-Status: `Device::execute` takes a command buffer and returns a response buffer, checking the header only. No TPM
-command is implemented yet, and it is not on crates.io.
+Status: `Device::execute` takes a command buffer and returns a response buffer, and implements `TPM2_Startup` and the
+properties query of `TPM2_GetCapability`. Nothing else is implemented, and it is not on crates.io.
 
 ## Use
 

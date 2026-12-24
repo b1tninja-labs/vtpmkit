@@ -10,3 +10,7 @@ publish = false # remove once the name is confirmed free: python names.py --crat
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Tests only (owner, 2026-12-23): the client that drives the device. Not a dependency of the device (D3).
+tpmkit = { path = "../../../tpmkit/crates/tpmkit" }
