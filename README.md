@@ -2,7 +2,8 @@
 
 A software TPM 2.0 device that answers tpmkit's command stream, for virtual-TPM work with Hyper-V guests and passkey and key-attestation tests
 
-Status: scaffold. Nothing here is implemented beyond `name()`.
+Status: `Device::execute` takes a command buffer and returns a response buffer, checking the header only. No TPM
+command is implemented yet, and it is not on crates.io.
 
 ## Use
 

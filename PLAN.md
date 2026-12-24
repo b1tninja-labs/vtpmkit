@@ -1,7 +1,7 @@
 # vtpmkit: a software TPM 2.0 device
 
-Status: **scaffolded 2026-12-20 at the owner's request; untiered and unsequenced; no behaviour built.** The Rust
-workspace and its gates exist; every obligation in `ROADMAP.md` is `[open]`.
+Status: **scaffolded 2026-12-20 at the owner's request; untiered and unsequenced; no command implemented.** The Rust
+workspace and its gates exist; rung 1 (header checks only) is built, the rest of `ROADMAP.md` is `[open]`.
 
 ## The idea
 

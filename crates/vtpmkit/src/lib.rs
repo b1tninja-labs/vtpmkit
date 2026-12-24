@@ -1,5 +1,9 @@
 //! A software TPM 2.0 device that answers tpmkit's command stream, for virtual-TPM work with Hyper-V guests and passkey and key-attestation tests
 
+mod device;
+
+pub use device::Device;
+
 /// The name of this crate, as Cargo knows it.
 #[must_use]
 pub const fn name() -> &'static str {
