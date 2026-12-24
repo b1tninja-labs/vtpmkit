@@ -6,61 +6,31 @@
 //! - Part 3 5.3 (nothing but `TPM2_Startup` before startup), 5.5 (sessions tag), 5.8 (unmarshaling errors).
 //! - Part 3 6.1: a failed command is answered with the no-sessions tag; an unrecognised command tag is answered with
 //!   `TPM_ST_RSP_COMMAND` and `TPM_RC_BAD_TAG`. Part 2 6.6.1 words the second case differently; this follows Part 3.
-//! - Part 3 9.3 (`TPM2_Startup`) and 30.2 (`TPM2_GetCapability`).
-//! - Part 2 Tables 12, 16, 19, 20, 22, 23, 101, 113 and 119 for values and layouts.
+//! - Part 3 9.3 (`TPM2_Startup`), 30.2 (`TPM2_GetCapability`) and 22 (PCRs, in `pcr.rs`).
+//! - Part 2 Tables 23, 101, 113 and 119 for layouts; values are in `codes.rs`.
 //!
 //! Gaps against those clauses, all deliberate for now:
 //!
-//! - No sessions: a sessions tag is refused with `TPM_RC_AUTH_CONTEXT`, although `TPM2_GetCapability` allows an audit
-//!   session.
+//! - No sessions but the password one on `TPM2_PCR_Extend`: elsewhere a sessions tag is refused with
+//!   `TPM_RC_AUTH_CONTEXT`, although `TPM2_GetCapability` and `TPM2_PCR_Read` allow an audit session.
+//! - One PCR bank, SHA-256, although PTP 1.05 also requires SHA-384.
 //! - `TPM2_Shutdown` is not implemented, so `Startup(STATE)` never has a saved state and is always refused.
 //! - `TPM2_GetCapability` answers `TPM_CAP_TPM_PROPERTIES` only, with a few properties; other categories are refused
 //!   with `TPM_RC_VALUE`.
 //! - No Failure mode, localities or self test.
 
+use crate::codes::{
+    CAP_TPM_PROPERTIES, CC_GET_CAPABILITY, CC_PCR_EXTEND, CC_PCR_READ, CC_STARTUP, HT_SESSIONS,
+    RC_ATTRIBUTES, RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_AUTHSIZE, RC_BAD_AUTH, RC_BAD_TAG,
+    RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_HANDLE, RC_INITIALIZE, RC_INSUFFICIENT, RC_NONCE,
+    RC_REFERENCE_S0, RC_SUCCESS, RC_VALUE, RH_NULL, RS_PW, ST_NO_SESSIONS, ST_RSP_COMMAND,
+    ST_SESSIONS, SU_CLEAR, in_handle, in_parameter, in_session,
+};
+use crate::pcr::{self, Pcrs};
+use crate::wire::{end, length, take, take_slice};
+
 /// Octets in a command or response header: tag, size and code.
 const HEADER_LEN: usize = 10;
-
-/// `TPM_ST_RSP_COMMAND`, Part 2 Table 19.
-const ST_RSP_COMMAND: u16 = 0x00C4;
-/// `TPM_ST_NO_SESSIONS`, Part 2 Table 19.
-const ST_NO_SESSIONS: u16 = 0x8001;
-/// `TPM_ST_SESSIONS`, Part 2 Table 19.
-const ST_SESSIONS: u16 = 0x8002;
-
-/// `TPM_CC_Startup`, Part 2 Table 12.
-const CC_STARTUP: u32 = 0x0000_0144;
-/// `TPM_CC_GetCapability`, Part 2 Table 12.
-const CC_GET_CAPABILITY: u32 = 0x0000_017A;
-
-/// `TPM_RC_SUCCESS`, Part 2 Table 16.
-const RC_SUCCESS: u32 = 0x000;
-/// `TPM_RC_BAD_TAG`, Part 2 Table 16.
-const RC_BAD_TAG: u32 = 0x01E;
-/// `TPM_RC_INITIALIZE`, Part 2 Table 16 (`RC_VER1 + 0x000`).
-const RC_INITIALIZE: u32 = 0x100;
-/// `TPM_RC_COMMAND_SIZE`, Part 2 Table 16 (`RC_VER1 + 0x042`).
-const RC_COMMAND_SIZE: u32 = 0x142;
-/// `TPM_RC_COMMAND_CODE`, Part 2 Table 16 (`RC_VER1 + 0x043`).
-const RC_COMMAND_CODE: u32 = 0x143;
-/// `TPM_RC_AUTH_CONTEXT`, Part 2 Table 16 (`RC_VER1 + 0x045`).
-const RC_AUTH_CONTEXT: u32 = 0x145;
-/// `TPM_RC_VALUE`, Part 2 Table 16 (`RC_FMT1 + 0x004`).
-const RC_VALUE: u32 = 0x084;
-/// `TPM_RC_SIZE`, Part 2 Table 16 (`RC_FMT1 + 0x015`).
-const RC_SIZE: u32 = 0x095;
-/// `TPM_RC_INSUFFICIENT`, Part 2 Table 16 (`RC_FMT1 + 0x01A`).
-const RC_INSUFFICIENT: u32 = 0x09A;
-/// `TPM_RC_P`, Part 2 Table 16: the error is in a parameter.
-const RC_P: u32 = 0x040;
-/// `TPM_RC_1`, Part 2 Table 16: one step of the parameter number.
-const RC_1: u32 = 0x100;
-
-/// `TPM_SU_CLEAR`, Part 2 Table 20.
-const SU_CLEAR: u16 = 0x0000;
-
-/// `TPM_CAP_TPM_PROPERTIES`, Part 2 Table 22.
-const CAP_TPM_PROPERTIES: u32 = 0x0000_0006;
 
 /// The properties of the first fixed group this device reports, in tag order (`PT_FIXED + n`, Part 2 Table 23).
 ///
@@ -86,13 +56,14 @@ const PROPERTIES: [(u32, u32); 10] = [
 #[derive(Debug, Default)]
 pub struct Device {
     started: bool,
+    pcrs: Pcrs,
 }
 
 impl Device {
     /// A new device, not yet started.
     #[must_use]
-    pub const fn new() -> Self {
-        Self { started: false }
+    pub fn new() -> Self {
+        Self::default()
     }
 
     /// Takes one whole command buffer and returns one whole response buffer.
@@ -105,13 +76,14 @@ impl Device {
             return response(ST_RSP_COMMAND, RC_BAD_TAG, &[]);
         };
         match self.dispatch(tag, command) {
-            Ok(parameters) => response(ST_NO_SESSIONS, RC_SUCCESS, &parameters),
+            Ok(Reply::Plain(parameters)) => response(ST_NO_SESSIONS, RC_SUCCESS, &parameters),
+            Ok(Reply::Authorized) => response(ST_SESSIONS, RC_SUCCESS, &PASSWORD_REPLY),
             Err(code) => response(ST_NO_SESSIONS, code, &[]),
         }
     }
 
     /// The checks after the tag, then the command. A failure changes no state (Part 3 6.2).
-    fn dispatch(&mut self, tag: u16, command: &[u8]) -> Result<Vec<u8>, u32> {
+    fn dispatch(&mut self, tag: u16, command: &[u8]) -> Result<Reply, u32> {
         let mut rest = command.get(2..).unwrap_or_default();
         let size = take(&mut rest).map(u32::from_be_bytes);
         if size.and_then(|n| usize::try_from(n).ok()) != Some(command.len()) {
@@ -119,20 +91,43 @@ impl Device {
         }
         // A command code that cannot be read and one that is not implemented are answered alike.
         let code = take(&mut rest).map(u32::from_be_bytes);
-        let Some(code @ (CC_STARTUP | CC_GET_CAPABILITY)) = code else {
+        let Some(code @ (CC_STARTUP | CC_GET_CAPABILITY | CC_PCR_READ | CC_PCR_EXTEND)) = code
+        else {
             return Err(RC_COMMAND_CODE);
         };
         if !self.started && code != CC_STARTUP {
             return Err(RC_INITIALIZE);
         }
+        if code == CC_PCR_EXTEND {
+            return self.pcr_extend(tag, rest);
+        }
         if tag == ST_SESSIONS {
             return Err(RC_AUTH_CONTEXT);
         }
-        if code == CC_STARTUP {
-            self.startup(rest)
-        } else {
-            get_capability(rest)
+        match code {
+            CC_STARTUP => self.startup(rest),
+            CC_PCR_READ => self.pcrs.read(rest),
+            _ => get_capability(rest),
         }
+        .map(Reply::Plain)
+    }
+
+    /// `TPM2_PCR_Extend`: one handle, which needs authorization, then the digests.
+    fn pcr_extend(&mut self, tag: u16, mut rest: &[u8]) -> Result<Reply, u32> {
+        let handle = take(&mut rest)
+            .map(u32::from_be_bytes)
+            .ok_or(in_handle(RC_INSUFFICIENT, 1))?;
+        let index = match handle {
+            RH_NULL => None,
+            index if index < pcr::COUNT => Some(index),
+            _ => return Err(in_handle(RC_VALUE, 1)),
+        };
+        if tag != ST_SESSIONS {
+            return Err(RC_AUTH_MISSING);
+        }
+        password(&mut rest)?;
+        self.pcrs.extend(index, rest)?;
+        Ok(Reply::Authorized)
     }
 
     fn startup(&mut self, mut parameters: &[u8]) -> Result<Vec<u8>, u32> {
@@ -148,8 +143,64 @@ impl Device {
             return Err(in_parameter(RC_VALUE, 1));
         }
         self.started = true;
+        self.pcrs = Pcrs::default();
         Ok(Vec::new())
     }
+}
+
+/// What a successful command sends back.
+enum Reply {
+    /// Response parameters, with no sessions.
+    Plain(Vec<u8>),
+    /// No parameters, after a password authorization.
+    Authorized,
+}
+
+/// `parameterSize` of zero, then the password session's answer: no nonce, `continueSession`, no HMAC.
+const PASSWORD_REPLY: [u8; 9] = [0, 0, 0, 0, 0, 0, 0x01, 0, 0];
+
+/// The authorization area of a command with one handle to authorize, holding a password session for an empty
+/// `authValue`, which every PCR has (PTP 1.05 4.6). Other sessions are not implemented.
+fn password(from: &mut &[u8]) -> Result<(), u32> {
+    let size = take(from).map(u32::from_be_bytes).ok_or(RC_AUTHSIZE)?;
+    // At least a handle, an empty nonce, the attributes and an empty value (Part 3 5.5).
+    let mut area = usize::try_from(size)
+        .ok()
+        .filter(|n| *n >= 9)
+        .and_then(|n| take_slice(from, n))
+        .ok_or(RC_AUTHSIZE)?;
+    let session = u32::from_be_bytes(take(&mut area).ok_or(RC_AUTHSIZE)?);
+    if session != RS_PW {
+        // No HMAC or policy session can be loaded yet.
+        return Err(if HT_SESSIONS.contains(&session.to_be_bytes()[0]) {
+            RC_REFERENCE_S0
+        } else {
+            in_session(RC_HANDLE, 1)
+        });
+    }
+    if !sized(&mut area)?.is_empty() {
+        return Err(in_session(RC_NONCE, 1));
+    }
+    let [attributes] = take(&mut area).ok_or(RC_AUTHSIZE)?;
+    // continueSession is allowed either way; nothing else is for a password.
+    if attributes & !0x01 != 0 {
+        return Err(in_session(RC_ATTRIBUTES, 1));
+    }
+    // Trailing zeros are not part of an authValue.
+    if sized(&mut area)?.iter().any(|b| *b != 0) {
+        return Err(in_session(RC_BAD_AUTH, 1));
+    }
+    if area.is_empty() {
+        Ok(())
+    } else {
+        Err(RC_AUTHSIZE)
+    }
+}
+
+/// A `TPM2B` inside the authorization area.
+fn sized<'a>(from: &mut &'a [u8]) -> Result<&'a [u8], u32> {
+    let size = take(from).map(u16::from_be_bytes).ok_or(RC_AUTHSIZE)?;
+    take_slice(from, usize::from(size)).ok_or(RC_AUTHSIZE)
 }
 
 /// `TPM2_GetCapability`: the capability, the first property wanted and how many.
@@ -181,32 +232,6 @@ fn get_capability(mut parameters: &[u8]) -> Result<Vec<u8>, u32> {
         out.extend_from_slice(&value.to_be_bytes());
     }
     Ok(out)
-}
-
-/// The next `N` octets, if there are that many.
-fn take<const N: usize>(from: &mut &[u8]) -> Option<[u8; N]> {
-    let (head, tail) = from.split_first_chunk()?;
-    *from = tail;
-    Some(*head)
-}
-
-/// Octets left after the last parameter. Table 3 of Part 3 5.8 does not name this case; `TPM_RC_SIZE` is inferred.
-const fn end(rest: &[u8]) -> Result<(), u32> {
-    if rest.is_empty() {
-        Ok(())
-    } else {
-        Err(RC_SIZE)
-    }
-}
-
-/// A format-one code saying which parameter was wrong, which Part 3 5.8 makes optional.
-const fn in_parameter(code: u32, number: u32) -> u32 {
-    code + RC_P + number * RC_1
-}
-
-/// A length the device built itself, far below `u32::MAX`.
-fn length(n: usize) -> u32 {
-    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 /// A header and, on success, parameters. An error response is the header alone (Part 2 6.6.1).
