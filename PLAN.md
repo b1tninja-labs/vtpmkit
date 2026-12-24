@@ -29,8 +29,8 @@ Whether `vtpmkit` reuses `tpmkit`'s marshalling by path dependency (D3) or defin
 
 ## What it must not do
 
-- **Pretend to be hardware.** Its endorsement and manufacturer identity say virtual, so a verifier can refuse it, the
-  same rule `ctapkit` sets for a virtual authenticator.
+- **Pretend to be hardware.** Its manufacturer is the TCG registry's simulator value and its vendor strings say virtual, and it has no
+  endorsement hierarchy or certificate, so a verifier can refuse it, the same rule `ctapkit` sets for a virtual authenticator.
 - **Persist or export secrets without an owner decision (D5).** The default is a device that lives in memory and is
   gone when the process ends.
 - **Claim conformance.** A software TPM passing its own tests is not a result about any other TPM. A conformance claim

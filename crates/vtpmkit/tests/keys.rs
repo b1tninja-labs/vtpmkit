@@ -456,6 +456,10 @@ fn only_the_two_shapes_of_key_are_taken() {
     let parameters = creation(&[], &good, &[]);
     let platform = with_password(&mut device, code, 0x4000_000C, &[], &parameters, 1).unwrap_err();
     assert_eq!(name(platform), "TPM_RC_VALUE");
+    // There is no endorsement hierarchy, so no endorsement key to take for a vendor's.
+    let endorsement =
+        with_password(&mut device, code, 0x4000_000B, &[], &parameters, 1).unwrap_err();
+    assert_eq!(name(endorsement), "TPM_RC_VALUE");
     let wrong = with_password(&mut device, code, OWNER, b"x", &parameters, 1).unwrap_err();
     assert_eq!(name(wrong), "TPM_RC_BAD_AUTH");
 }

@@ -149,7 +149,9 @@ fn the_identity_says_virtual_and_names_no_vendor() {
     let mut wire = started();
     let (more, list) = properties(&mut wire, Property::MANUFACTURER.0, 100);
     assert!(!more);
-    assert_eq!(list[0], (Property::MANUFACTURER.0, 0));
+    // A simulator's value in the TCG registry (1.08, Table 3), so nobody's product.
+    let simulator = u32::from_be_bytes(*b"SIM0");
+    assert_eq!(list[0], (Property::MANUFACTURER.0, simulator));
     let text: Vec<u8> = list[1..]
         .iter()
         .flat_map(|(_, v)| v.to_be_bytes())

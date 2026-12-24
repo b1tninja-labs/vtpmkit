@@ -41,15 +41,15 @@ const HEADER_LEN: usize = 10;
 /// The properties of the first fixed group this device reports, in tag order (`PT_FIXED + n`, Part 2 Table 23).
 ///
 /// The revision values are those of the baseline it is written against (Part 2 Table 6 with errata 1.8), which is not a
-/// claim of conformance. The manufacturer is zero, which is nobody's vendor identifier as far as this project knows: the
-/// TCG registry is not among its sources. The vendor strings spell out that the device is virtual.
+/// claim of conformance. The manufacturer is `SIM0`, which the TCG TPM Vendor ID Registry 1.08 4.2 sets aside for
+/// simulators, with no protections implied. The vendor strings spell out that the device is virtual.
 const PROPERTIES: [(u32, u32); 10] = [
     (0x100, 0x322E_3000),                   // FAMILY_INDICATOR, "2.0"
     (0x101, 0),                             // LEVEL
     (0x102, 159),                           // REVISION
     (0x103, 32),                            // DAY_OF_YEAR
     (0x104, 2026),                          // YEAR
-    (0x105, 0),                             // MANUFACTURER
+    (0x105, u32::from_be_bytes(*b"SIM0")),  // MANUFACTURER
     (0x106, u32::from_be_bytes(*b"vtpm")),  // VENDOR_STRING_1
     (0x107, u32::from_be_bytes(*b"kit ")),  // VENDOR_STRING_2
     (0x108, u32::from_be_bytes(*b"virt")),  // VENDOR_STRING_3
