@@ -11,7 +11,7 @@
 //!
 //! Gaps against those clauses, all deliberate for now:
 //!
-//! - A session only authorizes (`TPM2_PCR_Extend` and the key commands of `keys.rs`): elsewhere a sessions tag is
+//! - A session only authorizes (`TPM2_PCR_Extend`, the key commands of `keys.rs` and the NV commands of `nv.rs`): elsewhere a sessions tag is
 //!   refused with `TPM_RC_AUTH_CONTEXT`,
 //!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
 //!   SHA-256 only; there are no policy sessions and no parameter encryption (see `session.rs`).
@@ -23,12 +23,14 @@
 
 use crate::codes::{
     CAP_TPM_PROPERTIES, CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_LOAD,
+    CC_NV_DEFINE_SPACE, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE,
     CC_PCR_EXTEND, CC_PCR_READ, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, HT_TRANSIENT,
     RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_INITIALIZE,
     RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS,
     SU_CLEAR, in_handle, in_parameter,
 };
 use crate::keys::{Entity, Keys, Output};
+use crate::nv::{Access, Nv};
 use crate::pcr::{self, Pcrs};
 use crate::session::Sessions;
 use crate::wire::{end, length, take};
@@ -63,6 +65,7 @@ pub struct Device {
     pcrs: Pcrs,
     sessions: Sessions,
     keys: Keys,
+    nv: Nv,
 }
 
 impl Device {
@@ -107,7 +110,12 @@ impl Device {
             | CC_CREATE_PRIMARY
             | CC_CREATE
             | CC_LOAD
-            | CC_SIGN),
+            | CC_SIGN
+            | CC_NV_DEFINE_SPACE
+            | CC_NV_UNDEFINE_SPACE
+            | CC_NV_READ_PUBLIC
+            | CC_NV_WRITE
+            | CC_NV_READ),
         ) = code
         else {
             return Err(RC_COMMAND_CODE);
@@ -115,9 +123,14 @@ impl Device {
         if !self.started && code != CC_STARTUP {
             return Err(RC_INITIALIZE);
         }
-        if matches!(
+        if !matches!(
             code,
-            CC_PCR_EXTEND | CC_CREATE_PRIMARY | CC_CREATE | CC_LOAD | CC_SIGN
+            CC_STARTUP
+                | CC_GET_CAPABILITY
+                | CC_PCR_READ
+                | CC_START_AUTH_SESSION
+                | CC_FLUSH_CONTEXT
+                | CC_NV_READ_PUBLIC
         ) {
             return self.authorized(tag, code, rest);
         }
@@ -129,24 +142,41 @@ impl Device {
             CC_PCR_READ => self.pcrs.read(rest),
             CC_START_AUTH_SESSION => self.sessions.start(rest),
             CC_FLUSH_CONTEXT => self.flush(rest),
+            CC_NV_READ_PUBLIC => self.nv.read_public(rest),
             _ => get_capability(rest),
         }
         .map(Reply::Plain)
     }
 
-    /// A command with one handle, which needs authorization.
+    /// A command whose first handle needs authorization. The NV commands on an index have a second handle, which does not.
     fn authorized(&mut self, tag: u16, code: u32, mut rest: &[u8]) -> Result<Reply, u32> {
         let handle = take(&mut rest)
             .map(u32::from_be_bytes)
             .ok_or(in_handle(RC_INSUFFICIENT, 1))?;
-        let entity = match code {
+        let access = match code {
+            CC_NV_UNDEFINE_SPACE => Some(Access::Undefine),
+            CC_NV_WRITE => Some(Access::Write),
+            CC_NV_READ => Some(Access::Read),
+            _ => None,
+        };
+        let mut index = 0;
+        let entity = match (code, access) {
+            (_, Some(access)) => {
+                index = take(&mut rest)
+                    .map(u32::from_be_bytes)
+                    .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
+                self.nv.entity(handle, index, access)?
+            }
             // The Name of a PCR is its handle, and its authValue is empty (PTP 1.05 4.6).
-            CC_PCR_EXTEND if handle == RH_NULL || handle < pcr::COUNT => Entity {
+            (CC_PCR_EXTEND, _) if handle == RH_NULL || handle < pcr::COUNT => Entity {
                 name: handle.to_be_bytes().to_vec(),
                 auth: Vec::new(),
             },
-            CC_PCR_EXTEND => return Err(in_handle(RC_VALUE, 1)),
-            _ => self.keys.entity(handle, code == CC_CREATE_PRIMARY)?,
+            (CC_PCR_EXTEND, _) => return Err(in_handle(RC_VALUE, 1)),
+            _ => self.keys.entity(
+                handle,
+                matches!(code, CC_CREATE_PRIMARY | CC_NV_DEFINE_SPACE),
+            )?,
         };
         if tag != ST_SESSIONS {
             return Err(RC_AUTH_MISSING);
@@ -159,13 +189,26 @@ impl Device {
             CC_CREATE => self.keys.create(handle, rest)?,
             CC_LOAD => self.keys.load(handle, rest)?,
             CC_SIGN => self.keys.sign(handle, rest)?,
+            CC_NV_DEFINE_SPACE => {
+                self.nv.define(rest)?;
+                Output::default()
+            }
+            CC_NV_UNDEFINE_SPACE => {
+                self.nv.undefine(index, rest)?;
+                Output::default()
+            }
+            CC_NV_WRITE => {
+                self.nv.write(index, rest)?;
+                Output::default()
+            }
+            CC_NV_READ => Output {
+                handle: None,
+                parameters: self.nv.read(index, rest)?,
+            },
             _ => {
-                let index = (handle != RH_NULL).then_some(handle);
-                self.pcrs.extend(index, rest)?;
-                Output {
-                    handle: None,
-                    parameters: Vec::new(),
-                }
+                let pcr = (handle != RH_NULL).then_some(handle);
+                self.pcrs.extend(pcr, rest)?;
+                Output::default()
             }
         };
         let session =

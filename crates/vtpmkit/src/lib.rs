@@ -4,6 +4,7 @@ mod codes;
 mod crypto;
 mod device;
 mod keys;
+mod nv;
 mod pcr;
 mod session;
 mod wire;

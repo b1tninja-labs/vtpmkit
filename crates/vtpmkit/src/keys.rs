@@ -97,6 +97,7 @@ pub(crate) struct Entity {
 }
 
 /// What a command returns besides its authorization.
+#[derive(Default)]
 pub(crate) struct Output {
     pub(crate) handle: Option<u32>,
     pub(crate) parameters: Vec<u8>,

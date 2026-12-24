@@ -1,0 +1,455 @@
+//! ROADMAP rung 6: NV indexes in memory, with `tpmkit` building the commands and splitting the responses.
+//!
+//! `TPMS_NV_PUBLIC` and the Names are laid out here from Part 2, and the HMAC is computed from FIPS 198-1's definition.
+//! Nothing is a result about any other TPM.
+
+use sha2::{Digest, Sha256};
+use tpmkit::constants::{CommandCode, PermanentHandle, ResponseCode, SessionType, StartupType};
+use tpmkit::framing::{
+    AuthorizationCommand, FramingLimits, Response, SessionsTag, build_command, parse_response,
+};
+use tpmkit::marshal::Reader;
+use vtpmkit::Device;
+
+const OWNER: u32 = 0x4000_0001;
+const INDEX: u32 = 0x0100_0001;
+
+const OWNERWRITE: u32 = 1 << 1;
+const AUTHWRITE: u32 = 1 << 2;
+const WRITEALL: u32 = 1 << 12;
+const OWNERREAD: u32 = 1 << 17;
+const AUTHREAD: u32 = 1 << 18;
+const NO_DA: u32 = 1 << 25;
+const WRITTEN: u32 = 1 << 29;
+const BY_OWNER: u32 = OWNERWRITE | OWNERREAD;
+const BY_INDEX: u32 = AUTHWRITE | AUTHREAD | NO_DA;
+
+fn hash(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for part in parts {
+        h.update(part);
+    }
+    h.finalize().into()
+}
+
+/// FIPS 198-1 for a key no longer than a block.
+fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    block[..key.len()].copy_from_slice(key);
+    let pad = |x: u8| block.map(|b| b ^ x);
+    let inner = hash(&[&[&pad(0x36)[..]], parts].concat());
+    hash(&[&pad(0x5C), &inner])
+}
+
+fn sized(contents: &[u8]) -> Vec<u8> {
+    let mut out = u16::try_from(contents.len())
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    out.extend_from_slice(contents);
+    out
+}
+
+fn public(handle: u32, attributes: u32, size: u16) -> Vec<u8> {
+    let mut p = handle.to_be_bytes().to_vec();
+    p.extend_from_slice(&[0, 0x0B]);
+    p.extend_from_slice(&attributes.to_be_bytes());
+    p.extend_from_slice(&[0, 0]);
+    p.extend_from_slice(&size.to_be_bytes());
+    p
+}
+
+fn name_of(public: &[u8]) -> Vec<u8> {
+    [&[0, 0x0B][..], &hash(&[public])].concat()
+}
+
+fn exchange(
+    device: &mut Device,
+    tag: SessionsTag,
+    code: CommandCode,
+    handles: &[u32],
+    auth: &[AuthorizationCommand<'_>],
+    parameters: &[u8],
+) -> Result<(Vec<u32>, Vec<u8>), ResponseCode> {
+    let limits = FramingLimits::unbounded();
+    let mut command = [0; 2048];
+    let n = build_command(&mut command, tag, code, handles, auth, parameters, &limits).unwrap();
+    let reply = device.execute(&command[..n]);
+    let response_handles = usize::from(code == CommandCode::START_AUTH_SESSION);
+    match parse_response(&reply, response_handles, &limits).unwrap() {
+        Response::Success(s) => Ok((s.handles.iter().collect(), s.parameters.to_vec())),
+        Response::Error(e) => Err(e.code),
+    }
+}
+
+fn with_password(
+    device: &mut Device,
+    code: CommandCode,
+    handles: &[u32],
+    password: &[u8],
+    parameters: &[u8],
+) -> Result<Vec<u8>, ResponseCode> {
+    let auth = AuthorizationCommand {
+        session_handle: PermanentHandle::RS_PW.0,
+        nonce: &[],
+        attributes: 0,
+        hmac: password,
+    };
+    exchange(
+        device,
+        SessionsTag::Sessions,
+        code,
+        handles,
+        &[auth],
+        parameters,
+    )
+    .map(|(_, p)| p)
+}
+
+fn started() -> Device {
+    let mut device = Device::new();
+    let clear = StartupType::CLEAR.0.to_be_bytes();
+    exchange(
+        &mut device,
+        SessionsTag::NoSessions,
+        CommandCode::STARTUP,
+        &[],
+        &[],
+        &clear,
+    )
+    .unwrap();
+    device
+}
+
+fn define(
+    device: &mut Device,
+    handle: u32,
+    attributes: u32,
+    size: u16,
+    auth: &[u8],
+) -> Result<(), ResponseCode> {
+    let parameters = [sized(auth), sized(&public(handle, attributes, size))].concat();
+    with_password(
+        device,
+        CommandCode::NV_DEFINE_SPACE,
+        &[OWNER],
+        &[],
+        &parameters,
+    )
+    .map(|_| ())
+}
+
+fn write(
+    device: &mut Device,
+    who: u32,
+    password: &[u8],
+    data: &[u8],
+    offset: u16,
+) -> Result<(), ResponseCode> {
+    let parameters = [sized(data), offset.to_be_bytes().to_vec()].concat();
+    with_password(
+        device,
+        CommandCode::NV_WRITE,
+        &[who, INDEX],
+        password,
+        &parameters,
+    )
+    .map(|_| ())
+}
+
+fn read(
+    device: &mut Device,
+    who: u32,
+    password: &[u8],
+    size: u16,
+    offset: u16,
+) -> Result<Vec<u8>, ResponseCode> {
+    let parameters = [size.to_be_bytes(), offset.to_be_bytes()].concat();
+    let reply = with_password(
+        device,
+        CommandCode::NV_READ,
+        &[who, INDEX],
+        password,
+        &parameters,
+    )?;
+    let mut r = Reader::new(&reply);
+    let n = usize::from(r.u16().unwrap());
+    let data = r.bytes(n).unwrap().to_vec();
+    r.finish().unwrap();
+    Ok(data)
+}
+
+fn undefine(device: &mut Device) -> Result<(), ResponseCode> {
+    with_password(
+        device,
+        CommandCode::NV_UNDEFINE_SPACE,
+        &[OWNER, INDEX],
+        &[],
+        &[],
+    )
+    .map(|_| ())
+}
+
+/// The public area and Name.
+fn read_public(device: &mut Device, handle: u32) -> Result<(Vec<u8>, Vec<u8>), ResponseCode> {
+    let code = CommandCode::NV_READ_PUBLIC;
+    let (_, reply) = exchange(device, SessionsTag::NoSessions, code, &[handle], &[], &[])?;
+    let mut r = Reader::new(&reply);
+    let mut take = || {
+        let n = usize::from(r.u16().unwrap());
+        r.bytes(n).unwrap().to_vec()
+    };
+    let out = (take(), take());
+    r.finish().unwrap();
+    Ok(out)
+}
+
+fn name(code: ResponseCode) -> String {
+    code.base_name().unwrap().to_owned()
+}
+
+#[test]
+fn an_index_is_written_and_read_back_in_parts() {
+    let mut device = started();
+    define(&mut device, INDEX, BY_OWNER, 16, &[]).unwrap();
+    let code = read(&mut device, OWNER, &[], 16, 0).unwrap_err();
+    assert_eq!(code, ResponseCode::NV_UNINITIALIZED);
+    write(&mut device, OWNER, &[], b"hello", 4).unwrap();
+    assert_eq!(
+        read(&mut device, OWNER, &[], 16, 0).unwrap(),
+        b"\0\0\0\0hello\0\0\0\0\0\0\0"
+    );
+    write(&mut device, OWNER, &[], b"HE", 4).unwrap();
+    assert_eq!(read(&mut device, OWNER, &[], 5, 4).unwrap(), b"HEllo");
+    assert_eq!(read(&mut device, OWNER, &[], 0, 16).unwrap(), b"");
+}
+
+#[test]
+fn the_name_follows_the_public_area_and_the_first_write_changes_it() {
+    let mut device = started();
+    define(&mut device, INDEX, BY_OWNER, 8, &[]).unwrap();
+    let (before, first) = read_public(&mut device, INDEX).unwrap();
+    assert_eq!(before, public(INDEX, BY_OWNER, 8));
+    assert_eq!(first, name_of(&before));
+    write(&mut device, OWNER, &[], b"x", 0).unwrap();
+    let (after, second) = read_public(&mut device, INDEX).unwrap();
+    assert_eq!(after, public(INDEX, BY_OWNER | WRITTEN, 8));
+    assert_eq!(second, name_of(&after));
+    assert_ne!(first, second);
+}
+
+#[test]
+fn an_index_with_its_own_password_keeps_the_owner_out() {
+    let mut device = started();
+    define(&mut device, INDEX, BY_INDEX, 8, b"pin").unwrap();
+    for wrong in [&b""[..], b"pim"] {
+        let code = write(&mut device, INDEX, wrong, b"secret", 0).unwrap_err();
+        assert_eq!(name(code), "TPM_RC_BAD_AUTH");
+    }
+    write(&mut device, INDEX, b"pin", b"secret", 0).unwrap();
+    assert_eq!(read(&mut device, INDEX, b"pin", 6, 0).unwrap(), b"secret");
+    let owner_write = write(&mut device, OWNER, &[], b"x", 0).unwrap_err();
+    let owner_read = read(&mut device, OWNER, &[], 6, 0).unwrap_err();
+    assert_eq!(owner_write, ResponseCode::NV_AUTHORIZATION);
+    assert_eq!(owner_read, ResponseCode::NV_AUTHORIZATION);
+    // The owner can still remove it.
+    undefine(&mut device).unwrap();
+    assert_eq!(
+        name(read_public(&mut device, INDEX).unwrap_err()),
+        "TPM_RC_HANDLE"
+    );
+}
+
+#[test]
+fn each_direction_needs_its_own_attribute() {
+    let mut device = started();
+    define(&mut device, INDEX, OWNERWRITE | AUTHREAD | NO_DA, 4, b"r").unwrap();
+    let code = write(&mut device, INDEX, b"r", b"x", 0).unwrap_err();
+    assert_eq!(code, ResponseCode::NV_AUTHORIZATION);
+    write(&mut device, OWNER, &[], b"x", 0).unwrap();
+    let code = read(&mut device, OWNER, &[], 1, 0).unwrap_err();
+    assert_eq!(code, ResponseCode::NV_AUTHORIZATION);
+    assert_eq!(read(&mut device, INDEX, b"r", 1, 0).unwrap(), b"x");
+}
+
+/// A write of `b"data"` at offset 0 by the index, in a fresh HMAC session, with the HMAC taken over these Names.
+fn session_write(device: &mut Device, key: &[u8], names: &[u8]) -> Result<(), ResponseCode> {
+    let null = PermanentHandle::NULL.0;
+    let mut start = sized(&[7; 32]);
+    start.extend_from_slice(&[0, 0, SessionType::HMAC.0, 0, 0x10, 0, 0x0B]);
+    let code = CommandCode::START_AUTH_SESSION;
+    let (handles, reply) = exchange(
+        device,
+        SessionsTag::NoSessions,
+        code,
+        &[null, null],
+        &[],
+        &start,
+    )
+    .unwrap();
+    let nonce_tpm = reply[2..].to_vec();
+
+    let parameters = [sized(b"data"), vec![0, 0]].concat();
+    let cp = hash(&[&CommandCode::NV_WRITE.0.to_be_bytes(), names, &parameters]);
+    let mac = hmac(key, &[&cp, &[9; 16], &nonce_tpm, &[0]]);
+    let auth = AuthorizationCommand {
+        session_handle: handles[0],
+        nonce: &[9; 16],
+        attributes: 0,
+        hmac: &mac,
+    };
+    let tag = SessionsTag::Sessions;
+    let out = exchange(
+        device,
+        tag,
+        CommandCode::NV_WRITE,
+        &[INDEX, INDEX],
+        &[auth],
+        &parameters,
+    );
+    if out.is_err() {
+        let flush = handles[0].to_be_bytes();
+        exchange(
+            device,
+            SessionsTag::NoSessions,
+            CommandCode::FLUSH_CONTEXT,
+            &[],
+            &[],
+            &flush,
+        )
+        .unwrap();
+    }
+    out.map(|_| ())
+}
+
+#[test]
+fn an_hmac_covers_both_names_as_they_are_now() {
+    let mut device = started();
+    define(&mut device, INDEX, BY_INDEX, 8, b"pin").unwrap();
+    let unwritten = name_of(&public(INDEX, BY_INDEX, 8));
+    let written = name_of(&public(INDEX, BY_INDEX | WRITTEN, 8));
+    let both = |n: &[u8]| [n, n].concat();
+
+    let code = session_write(&mut device, b"pin", &unwritten).unwrap_err();
+    assert_eq!(name(code), "TPM_RC_BAD_AUTH", "one Name only");
+    session_write(&mut device, b"pin", &both(&unwritten)).unwrap();
+    // The first write changed the Name.
+    let code = session_write(&mut device, b"pin", &both(&unwritten)).unwrap_err();
+    assert_eq!(name(code), "TPM_RC_BAD_AUTH", "a stale Name");
+    session_write(&mut device, b"pin", &both(&written)).unwrap();
+}
+
+#[test]
+fn ranges_are_checked() {
+    let mut device = started();
+    define(&mut device, INDEX, BY_OWNER, 8, &[]).unwrap();
+    let code = write(&mut device, OWNER, &[], &[1; 9], 0).unwrap_err();
+    assert_eq!(code, ResponseCode::NV_RANGE);
+    let code = write(&mut device, OWNER, &[], &[1; 2], 7).unwrap_err();
+    assert_eq!(code, ResponseCode::NV_RANGE);
+    write(&mut device, OWNER, &[], &[1; 2], 6).unwrap();
+    let code = read(&mut device, OWNER, &[], 9, 0).unwrap_err();
+    assert_eq!(code, ResponseCode::NV_RANGE);
+    let code = read(&mut device, OWNER, &[], 1025, 0).unwrap_err();
+    assert_eq!(name(code), "TPM_RC_VALUE");
+
+    undefine(&mut device).unwrap();
+    define(&mut device, INDEX, BY_OWNER | WRITEALL, 4, &[]).unwrap();
+    let code = write(&mut device, OWNER, &[], b"abc", 0).unwrap_err();
+    assert_eq!(code, ResponseCode::NV_RANGE);
+    write(&mut device, OWNER, &[], b"abcd", 0).unwrap();
+}
+
+#[test]
+fn only_ordinary_indexes_that_can_be_used_are_defined() {
+    let mut device = started();
+    for (handle, attributes, size, auth, expected) in [
+        // A counter.
+        (INDEX, BY_OWNER | 0x10, 8, &b""[..], "TPM_RC_ATTRIBUTES"),
+        (INDEX, BY_OWNER | WRITTEN, 8, b"", "TPM_RC_ATTRIBUTES"),
+        (INDEX, OWNERWRITE, 8, b"", "TPM_RC_ATTRIBUTES"),
+        (INDEX, OWNERREAD, 8, b"", "TPM_RC_ATTRIBUTES"),
+        (INDEX, AUTHWRITE | AUTHREAD, 8, b"", "TPM_RC_ATTRIBUTES"),
+        (INDEX, BY_OWNER, 2049, b"", "TPM_RC_SIZE"),
+        (INDEX, BY_OWNER, 8, &[1; 33], "TPM_RC_SIZE"),
+        (0x8100_0001, BY_OWNER, 8, b"", "TPM_RC_VALUE"),
+    ] {
+        let refused = define(&mut device, handle, attributes, size, auth).unwrap_err();
+        assert_eq!(name(refused), expected, "{attributes:#x} {size}");
+    }
+    define(&mut device, INDEX, BY_OWNER, 2048, &[]).unwrap();
+    let again = define(&mut device, INDEX, BY_OWNER, 8, &[]).unwrap_err();
+    assert_eq!(again, ResponseCode::NV_DEFINED);
+    for n in 1..8 {
+        define(&mut device, INDEX + n, BY_OWNER, 8, &[]).unwrap();
+    }
+    let full = define(&mut device, INDEX + 8, BY_OWNER, 8, &[]).unwrap_err();
+    assert_eq!(full, ResponseCode::NV_SPACE);
+    undefine(&mut device).unwrap();
+    define(&mut device, INDEX + 8, BY_OWNER, 8, &[]).unwrap();
+}
+
+#[test]
+fn every_truncation_and_single_octet_change_of_an_nv_command_is_answered() {
+    let limits = FramingLimits::unbounded();
+    let password = AuthorizationCommand {
+        session_handle: PermanentHandle::RS_PW.0,
+        nonce: &[],
+        attributes: 0,
+        hmac: &[],
+    };
+    let definition = [sized(&[]), sized(&public(INDEX + 1, BY_OWNER, 8))].concat();
+    let data = [sized(b"data"), vec![0, 0]].concat();
+    for (code, handles, parameters) in [
+        (CommandCode::NV_DEFINE_SPACE, vec![OWNER], definition),
+        (CommandCode::NV_WRITE, vec![OWNER, INDEX], data),
+        (CommandCode::NV_READ, vec![OWNER, INDEX], vec![0, 4, 0, 0]),
+        (
+            CommandCode::NV_UNDEFINE_SPACE,
+            vec![OWNER, INDEX],
+            Vec::new(),
+        ),
+    ] {
+        let mut command = [0; 256];
+        let tag = SessionsTag::Sessions;
+        let n = build_command(
+            &mut command,
+            tag,
+            code,
+            &handles,
+            &[password],
+            &parameters,
+            &limits,
+        )
+        .unwrap();
+        let mut device = started();
+        define(&mut device, INDEX, BY_OWNER, 8, &[]).unwrap();
+        write(&mut device, OWNER, &[], b"data", 0).unwrap();
+        for len in 10..n {
+            let mut cut = command[..len].to_vec();
+            cut[2..6].copy_from_slice(&u32::try_from(len).unwrap().to_be_bytes());
+            assert_eq!(device.execute(&cut).len(), 10, "length {len}");
+        }
+        for at in 0..n {
+            for octet in [0x00, 0x01, 0x80, 0xFF] {
+                let mut changed = command[..n].to_vec();
+                changed[at] = octet;
+                assert!(device.execute(&changed).len() >= 10, "octet {at}");
+            }
+        }
+    }
+}
+
+#[test]
+fn printing_a_device_shows_nothing_of_an_index() {
+    let mut device = started();
+    define(&mut device, INDEX, BY_INDEX, 8, b"pin").unwrap();
+    write(&mut device, INDEX, b"pin", b"secret", 0).unwrap();
+    let shown = format!("{device:?}");
+    assert!(shown.contains("defined: 1"), "{shown}");
+    // How byte vectors print, for the starts of the password and the data.
+    assert!(
+        !shown.contains("112, 105") && !shown.contains("115, 101"),
+        "{shown}"
+    );
+}

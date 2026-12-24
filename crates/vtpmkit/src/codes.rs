@@ -5,6 +5,11 @@ pub(crate) const ST_RSP_COMMAND: u16 = 0x00C4;
 pub(crate) const ST_NO_SESSIONS: u16 = 0x8001;
 pub(crate) const ST_SESSIONS: u16 = 0x8002;
 
+pub(crate) const CC_NV_UNDEFINE_SPACE: u32 = 0x0000_0122;
+pub(crate) const CC_NV_DEFINE_SPACE: u32 = 0x0000_012A;
+pub(crate) const CC_NV_WRITE: u32 = 0x0000_0137;
+pub(crate) const CC_NV_READ: u32 = 0x0000_014E;
+pub(crate) const CC_NV_READ_PUBLIC: u32 = 0x0000_0169;
 pub(crate) const CC_CREATE_PRIMARY: u32 = 0x0000_0131;
 pub(crate) const CC_CREATE: u32 = 0x0000_0153;
 pub(crate) const CC_LOAD: u32 = 0x0000_0157;
@@ -29,6 +34,11 @@ pub(crate) const RC_AUTH_CONTEXT: u32 = 0x145;
 pub(crate) const RC_OBJECT_MEMORY: u32 = 0x902;
 pub(crate) const RC_REFERENCE_H0: u32 = 0x910;
 pub(crate) const RC_SESSION_HANDLES: u32 = 0x905;
+pub(crate) const RC_NV_RANGE: u32 = 0x146;
+pub(crate) const RC_NV_AUTHORIZATION: u32 = 0x149;
+pub(crate) const RC_NV_UNINITIALIZED: u32 = 0x14A;
+pub(crate) const RC_NV_SPACE: u32 = 0x14B;
+pub(crate) const RC_NV_DEFINED: u32 = 0x14C;
 pub(crate) const RC_LOCALITY: u32 = 0x907;
 pub(crate) const RC_REFERENCE_S0: u32 = 0x918;
 // Format one: `RC_FMT1 + n`, which takes the modifiers below.
@@ -67,6 +77,7 @@ pub(crate) const ECC_NIST_P256: u16 = 0x0003;
 pub(crate) const ST_CREATION: u16 = 0x8021;
 pub(crate) const ST_HASHCHECK: u16 = 0x8024;
 pub(crate) const RH_OWNER: u32 = 0x4000_0001;
+pub(crate) const HT_NV_INDEX: u8 = 0x01;
 pub(crate) const HT_TRANSIENT: u8 = 0x80;
 /// `TRANSIENT_FIRST`: the handle of the first loaded object.
 pub(crate) const TRANSIENT_FIRST: u32 = 0x8000_0000;
