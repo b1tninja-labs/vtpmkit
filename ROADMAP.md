@@ -47,7 +47,7 @@ Client profile 1.05. Those are the chip's own reports; no command was sent to it
 
 | # | Decision | Default until answered |
 |---|---|---|
-| D1 | Name: `vtpmkit` was free on crates.io on 2026-12-20; publish at all? | `publish = false` stays |
+| D1 | Name: `vtpmkit` was free on crates.io on 2026-12-20; publish at all? **Decided by the owner 2026-12-23: publish, to GitHub and crates.io** | decided |
 | D2 | Which TCG revision, shared with `tpmkit`'s D2. **Decided by the owner 2026-12-23: Rev 01.59 with errata 1.8**, the revision the development chip reports. Other revisions are planned profiles. `tpmkit` took the same baseline the same day (its commit 71c0f5a) | decided; the cited 01.38 sections were compared with 01.59 on 2026-12-23 |
 | D3 | Path dependency on `tpmkit` for marshalling and constants, or a separate copy | no dependency |
 | D4 | Any connection to a Hyper-V guest, and by what route | none: a lab device only |
