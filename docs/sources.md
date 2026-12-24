@@ -302,6 +302,8 @@ page image was viewed. Paraphrased; Rev 01.38 unless another revision is named.
 
 ## Recommendation for the TCG revision (not a decision)
 
+Superseded 2026-12-23 by the owner's decision, in "01.59 and the owner's chip" below.
+
 `tpmkit` recorded, as decided 2026-12-15 by the owner's instruction "start with the version we have available", a
 baseline of Rev 01.38 with errata 1.16, later revisions reached by asking the TPM. That is the owner's, and D2 here is
 the owner's too. My recommendation, for the owner to accept or overturn:
@@ -325,9 +327,10 @@ since a software device has no installed base on 01.38.
 The chip available for development reports specification 1.59 and PC Client profile 1.05 (`tpmtool`, run by the owner).
 `ptp-1.05` section 1 requires library Rev 01.59 or later, which is consistent.
 
-**This changes the recommendation above, still not a decision:** baseline 01.59 with errata 1.8 rather than 01.38. It
+**Decided by the owner 2026-12-23: the baseline is 01.59 with errata 1.8** (D2), replacing the 01.38 recommendation
+above. It
 matches the only real TPM there is to compare `tpmkit` against. `tpmkit` chose 01.38 on 2026-12-15 as the version then
-available; the 01.59 files were retrieved on 2026-12-17. Before adopting it: compare 01.59 with the 01.38 clauses
+available; the 01.59 files were retrieved on 2026-12-17. Before building: compare 01.59 with the 01.38 clauses
 read here, since every section cited for rungs 1 to 5 is 01.38. `TPM2_SignDigest` is new in Version 185, so signing on
 this baseline is `TPM2_Sign`.
 

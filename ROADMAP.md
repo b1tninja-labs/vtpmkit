@@ -2,7 +2,7 @@
 
 Written 2026-12-20. `vtpmkit` is a Rust workspace; `PLAN.md` holds the design and the ladder, `docs/sources.md` the
 sources and what was read. Rows are `Status | Obligation | Anchor | Test`, the grammar `projecthub sync` reads for Rust
-projects. Every row is `[open]` today. Source reading was done 2026-12-20 to 23 (`docs/sources.md`); only the sections listed there count as read.
+projects. Every row is `[open]` today. Source reading was done 2026-12-20 to 23 (`docs/sources.md`); only the sections listed there count as read. The baseline is 01.59 (D2); the anchors below cite 01.38 until checked against it.
 
 Status:
 
@@ -35,8 +35,8 @@ The only TPM chip available for development is the one in the owner's machine (o
 `tpmtool getdeviceinformation` on it that day: TPM 2.0, manufacturer AMD, specification 1.59, errata date 2020-06-18, PC
 Client profile 1.05. Those are the chip's own reports; no command was sent to it for this project. Support for any other hardware is planned only.
 
-- **Version 185 profile.** A second behaviour set for the device beside 01.38, for the places where they differ. See
-  D2.
+- **Version 185 and 01.38 profiles.** Further behaviour sets for the device beside the 01.59 baseline, for the places
+  where they differ. See D2.
 - **TPM 1.2.** An optional feature, so that `tpmkit` can be tested against 1.x behaviour without old hardware. Blocked:
   the TPM 1.2 Main Specification is cited by served documents but was not found in the collection (searched
   2026-12-23). A matching client feature would change `tpmkit`'s non-goal, which is `tpmkit`'s owner decision. A test
@@ -47,7 +47,7 @@ Client profile 1.05. Those are the chip's own reports; no command was sent to it
 | # | Decision | Default until answered |
 |---|---|---|
 | D1 | Name: `vtpmkit` was free on crates.io on 2026-12-20; publish at all? | `publish = false` stays |
-| D2 | Which TCG revision, shared with `tpmkit`'s D2. Owner, 2026-12-23: thinks both 01.38 and Version 185 should be supported; proposed 01.38 with errata 1.16 first and as default, not confirmed. The owner's chip reports 01.59, which is served (`docs/sources.md`), so 01.59 with errata 1.8 is now proposed instead, also not confirmed | nothing built until answered |
+| D2 | Which TCG revision, shared with `tpmkit`'s D2. **Decided by the owner 2026-12-23: Rev 01.59 with errata 1.8**, the revision the development chip reports. Other revisions are planned profiles. `tpmkit`'s D2 still says 01.38 | decided; no row is built from a 01.38 reading until the section is checked against 01.59 |
 | D3 | Path dependency on `tpmkit` for marshalling and constants, or a separate copy | no dependency |
 | D4 | Any connection to a Hyper-V guest, and by what route | none: a lab device only |
 | D5 | May the device persist state (an NV file, an endorsement seed) and where | no: memory only |
