@@ -279,6 +279,20 @@ fn three_sessions_load_and_flush_frees_one() {
     assert_eq!(start(&mut device).unwrap().handle, FIRST + 1);
     assert_eq!(name(flush(&mut device, FIRST + 3)), "TPM_RC_HANDLE");
     assert_eq!(name(flush(&mut device, 0x8000_0000)), "TPM_RC_HANDLE");
+    // Neither a session nor an object.
+    for other in [0x4000_0001, 0x0100_0000, 0x8100_0000] {
+        assert_eq!(flush(&mut device, other).unwrap_err().0, 0x1C4, "{other:x}");
+    }
+}
+
+#[test]
+fn a_reserved_attribute_bit_is_refused_as_such() {
+    let mut device = started();
+    let mut session = start(&mut device).unwrap();
+    for attributes in [0x08, 0x10, 0x09] {
+        let refused = good(&mut device, &mut session, attributes).unwrap_err();
+        assert_eq!(refused.0, 0x9A1, "{attributes:#x}");
+    }
 }
 
 #[test]

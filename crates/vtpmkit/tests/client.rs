@@ -162,6 +162,8 @@ fn the_identity_says_virtual_and_names_no_vendor() {
 #[test]
 fn a_query_returns_one_group_and_says_when_there_is_more() {
     let mut wire = started();
+    // Below the fixed group: from its start.
+    assert_eq!(properties(&mut wire, 0, 1).1[0].0, 0x100);
     // Below the first property of its group: the next higher one.
     assert_eq!(properties(&mut wire, 0x100, 1).1[0].0, 0x100);
     // Exactly the rest, one fewer, and none asked for.
@@ -178,7 +180,7 @@ fn a_query_returns_one_group_and_says_when_there_is_more() {
     assert!(properties(&mut wire, 0x108, 1).0);
     assert_eq!(properties(&mut wire, 0x108, 0), (true, Vec::new()));
     // Past the last, and in groups that hold nothing: no run into another group.
-    for first in [0x10A, 0x000, 0x0FF, 0x200] {
+    for first in [0x10A, 0x200] {
         assert_eq!(
             properties(&mut wire, first, 100),
             (false, Vec::new()),

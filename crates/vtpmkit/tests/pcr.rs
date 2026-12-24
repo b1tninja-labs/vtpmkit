@@ -335,12 +335,12 @@ fn each_bank_hashes_with_its_own_algorithm() {
 }
 
 #[test]
-fn two_digests_for_one_bank_extend_it_twice_and_count_once() {
+fn two_digests_for_one_bank_extend_it_twice_and_count_twice() {
     let mut device = started();
     let twice = digest_list(&[(Alg::SHA256, 0x11, 32), (Alg::SHA256, 0x11, 32)]);
     extend_with(&mut device, 0, password(&[]), &twice).unwrap();
     assert_eq!(value(&mut device, 0), TWICE);
-    assert_eq!(read(&mut device, [0; 3]).0, 1);
+    assert_eq!(read(&mut device, [0; 3]).0, 2);
 }
 
 #[test]

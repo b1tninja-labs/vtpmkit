@@ -265,7 +265,7 @@ fn each_direction_needs_its_own_attribute() {
     let mut device = started();
     define(&mut device, INDEX, OWNERWRITE | AUTHREAD | NO_DA, 4, b"r").unwrap();
     let code = write(&mut device, INDEX, b"r", b"x", 0).unwrap_err();
-    assert_eq!(code, ResponseCode::NV_AUTHORIZATION);
+    assert_eq!(name(code), "TPM_RC_AUTH_UNAVAILABLE");
     write(&mut device, OWNER, &[], b"x", 0).unwrap();
     let code = read(&mut device, OWNER, &[], 1, 0).unwrap_err();
     assert_eq!(code, ResponseCode::NV_AUTHORIZATION);
@@ -452,4 +452,38 @@ fn printing_a_device_shows_nothing_of_an_index() {
         !shown.contains("112, 105") && !shown.contains("115, 101"),
         "{shown}"
     );
+}
+
+#[test]
+fn an_unwritten_index_says_so_before_it_looks_at_the_password() {
+    let mut device = started();
+    define(&mut device, INDEX, BY_INDEX, 8, b"pin").unwrap();
+    for password in [&b"pin"[..], b"pim"] {
+        let code = read(&mut device, INDEX, password, 1, 0).unwrap_err();
+        assert_eq!(code, ResponseCode::NV_UNINITIALIZED);
+    }
+}
+
+#[test]
+fn a_handle_of_the_wrong_kind_is_a_value_error() {
+    let mut device = started();
+    define(&mut device, INDEX, BY_OWNER, 8, &[]).unwrap();
+    for (code, handles, expected) in [
+        (CommandCode::NV_UNDEFINE_SPACE, [INDEX, INDEX], 0x184),
+        (CommandCode::NV_UNDEFINE_SPACE, [OWNER, OWNER], 0x284),
+        (CommandCode::NV_WRITE, [0x4000_000B, INDEX], 0x184),
+        (CommandCode::NV_WRITE, [OWNER, 0x8000_0000], 0x284),
+    ] {
+        let refused = with_password(&mut device, code, &handles, &[], &[]).unwrap_err();
+        assert_eq!(refused.0, expected, "{handles:x?}");
+    }
+    let refused = with_password(
+        &mut device,
+        CommandCode::NV_WRITE,
+        &[INDEX + 1, INDEX],
+        &[],
+        &[],
+    );
+    assert_eq!(name(refused.unwrap_err()), "TPM_RC_HANDLE");
+    assert_eq!(read_public(&mut device, OWNER).unwrap_err().0, 0x184);
 }

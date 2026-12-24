@@ -281,7 +281,10 @@ fn wrap(
     private: &[u8],
 ) -> Result<Vec<u8>, u32> {
     let mut area = ALG_ECC.to_be_bytes().to_vec();
-    push_buffer(&mut area, auth);
+    // Padded to its largest size, so that the blob does not show how long it is.
+    let mut padded = auth.to_vec();
+    padded.resize(DIGEST, 0);
+    push_buffer(&mut area, &padded);
     push_buffer(&mut area, seed_value);
     push_buffer(&mut area, private);
     let mut encrypted = Vec::new();
@@ -325,7 +328,7 @@ fn unwrap(seed: &[u8], name: &[u8], mut from: &[u8]) -> Result<Sensitive, u32> {
     }
     let mut next = || buffer(&mut area).map(<[u8]>::to_vec).ok_or(failed);
     let parts = Sensitive {
-        auth: next()?,
+        auth: trimmed(&next()?).to_vec(),
         seed_value: next()?,
         private: next()?,
     };

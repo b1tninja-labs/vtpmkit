@@ -11,8 +11,9 @@ use hmac::Mac;
 
 use crate::codes::{
     ALG_NULL, ALG_SHA256, HMAC_SESSION_FIRST, HT_SESSIONS, RC_ATTRIBUTES, RC_AUTHSIZE, RC_BAD_AUTH,
-    RC_FAILURE, RC_HANDLE, RC_HASH, RC_INSUFFICIENT, RC_NONCE, RC_REFERENCE_S0, RC_SESSION_HANDLES,
-    RC_SIZE, RC_SYMMETRIC, RC_VALUE, RH_NULL, RS_PW, SE_HMAC, in_handle, in_parameter, in_session,
+    RC_FAILURE, RC_HANDLE, RC_HASH, RC_INSUFFICIENT, RC_NONCE, RC_REFERENCE_S0, RC_RESERVED_BITS,
+    RC_SESSION_HANDLES, RC_SIZE, RC_SYMMETRIC, RC_VALUE, RH_NULL, RS_PW, SE_HMAC, in_handle,
+    in_parameter, in_session,
 };
 use crate::crypto::{DIGEST, hash, hmac, mac, random};
 use crate::keys::trimmed;
@@ -96,6 +97,10 @@ impl Sessions {
         auth: &[u8],
     ) -> Result<Authorization, u32> {
         let block = block(from)?;
+        // Bits 3 and 4 are reserved (Part 2 `TPMA_SESSION`).
+        if block.attributes & 0x18 != 0 {
+            return Err(in_session(RC_RESERVED_BITS, 1));
+        }
         // continueSession is the only attribute implemented; a password allows no other.
         let allowed = block.attributes & !CONTINUE == 0;
 

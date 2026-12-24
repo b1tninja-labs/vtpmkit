@@ -24,10 +24,10 @@
 use crate::codes::{
     CAP_TPM_PROPERTIES, CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_LOAD,
     CC_NV_DEFINE_SPACE, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE,
-    CC_PCR_EXTEND, CC_PCR_READ, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, HT_TRANSIENT,
-    RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_INITIALIZE,
-    RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS,
-    SU_CLEAR, in_handle, in_parameter,
+    CC_PCR_EXTEND, CC_PCR_READ, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, HT_SESSIONS,
+    HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE,
+    RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND,
+    ST_SESSIONS, SU_CLEAR, in_handle, in_parameter,
 };
 use crate::keys::{Entity, Keys, Output};
 use crate::nv::{Access, Nv};
@@ -229,10 +229,11 @@ impl Device {
         let handle = take(&mut parameters).map(u32::from_be_bytes);
         let handle = handle.ok_or(in_parameter(RC_INSUFFICIENT, 1))?;
         end(parameters)?;
-        if handle.to_be_bytes()[0] == HT_TRANSIENT {
-            self.keys.flush(handle)?;
-        } else {
-            self.sessions.flush(handle)?;
+        match handle.to_be_bytes()[0] {
+            HT_TRANSIENT => self.keys.flush(handle)?,
+            kind if HT_SESSIONS.contains(&kind) => self.sessions.flush(handle)?,
+            // Not a context handle at all (Part 2 `TPMI_DH_CONTEXT`).
+            _ => return Err(in_parameter(RC_VALUE, 1)),
         }
         Ok(Vec::new())
     }
@@ -276,6 +277,8 @@ fn get_capability(mut parameters: &[u8]) -> Result<Vec<u8>, u32> {
         return Err(in_parameter(RC_VALUE, 1));
     }
 
+    // A tag below the fixed group starts at it (Part 4, `TPMCapGetProperties`).
+    let first = first.max(PROPERTIES[0].0);
     // Only the group of `first` is returned: groups are 256 tags wide (Part 3 30.2).
     let mut found = PROPERTIES
         .iter()

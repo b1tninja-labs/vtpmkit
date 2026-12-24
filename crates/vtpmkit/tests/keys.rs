@@ -513,6 +513,7 @@ fn every_truncation_and_single_octet_change_of_a_key_command_is_answered() {
     let mut device = started();
     let (parent, _) = primary(&mut device, &[]);
     let child = create(&mut device, parent, &[]);
+    let signer = load(&mut device, parent, &child.private, &child.public).unwrap();
     let password = AuthorizationCommand {
         session_handle: PermanentHandle::RS_PW.0,
         nonce: &[],
@@ -530,7 +531,7 @@ fn every_truncation_and_single_octet_change_of_a_key_command_is_answered() {
             parent,
             [sized(&child.private), sized(&child.public)].concat(),
         ),
-        (CommandCode::SIGN, parent, sign_parameters(&[5; 32])),
+        (CommandCode::SIGN, signer.0, sign_parameters(&[5; 32])),
     ] {
         let mut command = [0; 1024];
         let tag = SessionsTag::Sessions;
@@ -555,7 +556,7 @@ fn every_truncation_and_single_octet_change_of_a_key_command_is_answered() {
                 changed[at] = octet;
                 assert!(device.execute(&changed).len() >= 10, "octet {at}");
                 // Keep a slot free, so that a load goes on doing its whole work.
-                let _ = flush(&mut device, PRIMARY + 1);
+                let _ = flush(&mut device, PRIMARY + 2);
             }
         }
     }
@@ -572,4 +573,15 @@ fn printing_a_device_shows_no_secret() {
     for word in ["seed", "proof", "auth"] {
         assert!(!shown.contains(word), "{shown}");
     }
+}
+
+#[test]
+fn the_length_of_a_password_does_not_show_in_the_private_area() {
+    let mut device = started();
+    let (parent, _) = primary(&mut device, &[]);
+    let lengths: Vec<_> = [&b""[..], b"abc", &[7; 32]]
+        .iter()
+        .map(|auth| create(&mut device, parent, auth).private.len())
+        .collect();
+    assert_eq!(lengths, [lengths[0]; 3]);
 }

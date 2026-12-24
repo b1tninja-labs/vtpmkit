@@ -7,9 +7,9 @@
 //! `authValue` can be used has to be `noDA`. Octets never written read as zero, which is this device's choice.
 
 use crate::codes::{
-    ALG_SHA256, HT_NV_INDEX, RC_ATTRIBUTES, RC_HANDLE, RC_HASH, RC_INSUFFICIENT,
-    RC_NV_AUTHORIZATION, RC_NV_DEFINED, RC_NV_RANGE, RC_NV_SPACE, RC_NV_UNINITIALIZED, RC_SIZE,
-    RC_VALUE, RH_OWNER, in_handle, in_parameter,
+    ALG_SHA256, HT_NV_INDEX, RC_ATTRIBUTES, RC_AUTH_UNAVAILABLE, RC_HANDLE, RC_HASH,
+    RC_INSUFFICIENT, RC_NV_AUTHORIZATION, RC_NV_DEFINED, RC_NV_RANGE, RC_NV_SPACE,
+    RC_NV_UNINITIALIZED, RC_SIZE, RC_VALUE, RH_OWNER, RH_PLATFORM, in_handle, in_parameter,
 };
 use crate::crypto::{DIGEST, hash};
 use crate::keys::{Entity, trimmed};
@@ -87,6 +87,18 @@ impl Nv {
         handle: u32,
         access: Access,
     ) -> Result<Entity, u32> {
+        // Part 3 5.4: each handle first has to be of a kind the command takes.
+        let is_index = |h: u32| h.to_be_bytes()[0] == HT_NV_INDEX;
+        let hierarchy = auth_handle == RH_OWNER || auth_handle == RH_PLATFORM;
+        if !hierarchy && (matches!(access, Access::Undefine) || !is_index(auth_handle)) {
+            return Err(in_handle(RC_VALUE, 1));
+        }
+        if !hierarchy && self.index(auth_handle).is_none() {
+            return Err(in_handle(RC_HANDLE, 1));
+        }
+        if !is_index(handle) {
+            return Err(in_handle(RC_VALUE, 2));
+        }
         let index = self.index(handle).ok_or(in_handle(RC_HANDLE, 2))?;
         let (by_owner, by_index) = match access {
             // The owner removes what the owner defined, whatever the index allows of its data.
@@ -102,7 +114,15 @@ impl Nv {
         };
         let (name, auth) = if auth_handle == RH_OWNER && by_owner {
             (auth_handle.to_be_bytes().to_vec(), Vec::new())
-        } else if auth_handle == handle && by_index {
+        } else if auth_handle == handle {
+            // The index's authValue is not available for this (Part 3 5.6).
+            if !by_index {
+                return Err(RC_AUTH_UNAVAILABLE);
+            }
+            // Said before the authValue is looked at (Part 3 31.1).
+            if matches!(access, Access::Read) && index.attributes & WRITTEN == 0 {
+                return Err(RC_NV_UNINITIALIZED);
+            }
             (index.name(), index.auth.clone())
         } else {
             return Err(RC_NV_AUTHORIZATION);
@@ -219,6 +239,9 @@ impl Nv {
         let handle = take(&mut command).map(u32::from_be_bytes);
         let handle = handle.ok_or(in_handle(RC_INSUFFICIENT, 1))?;
         end(command)?;
+        if handle.to_be_bytes()[0] != HT_NV_INDEX {
+            return Err(in_handle(RC_VALUE, 1));
+        }
         let index = self.index(handle).ok_or(in_handle(RC_HANDLE, 1))?;
         let mut out = Vec::new();
         push_buffer(&mut out, &index.public());

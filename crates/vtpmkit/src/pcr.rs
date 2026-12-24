@@ -113,21 +113,17 @@ impl Pcrs {
         if (17..=22).contains(&index) {
             return Err(RC_LOCALITY);
         }
-        let mut changed = [false; Bank::COUNT];
+        // PTP 1.05 Table 6, TPM_PT_PCR_NO_INCREMENT.
+        let counted = !matches!(index, 16 | 21..=23);
         for (bank, digest) in digests {
             let value = self
                 .banks
                 .get_mut(bank as usize)
                 .and_then(|b| b.get_mut(index as usize));
-            let (Some(value), Some(changed)) = (value, changed.get_mut(bank as usize)) else {
-                continue;
-            };
+            let Some(value) = value else { continue };
             *value = bank.extend(value, digest);
-            *changed = true;
-        }
-        // PTP 1.05 Table 6, TPM_PT_PCR_NO_INCREMENT. Once for each bank that changed (Part 3 22.1 NOTE 2).
-        if !matches!(index, 16 | 21..=23) {
-            for _ in changed.into_iter().filter(|c| *c) {
+            // Once for each extend, so two digests for one bank count twice (Part 3 code, `TPM2_PCR_Extend`).
+            if counted {
                 self.update_counter = self.update_counter.wrapping_add(1);
             }
         }
