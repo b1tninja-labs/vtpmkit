@@ -18,7 +18,12 @@ sha2 = "0.10"
 hmac = "0.12"
 # nonceTPM has to be unpredictable, which takes the operating system's random source.
 getrandom = "0.3"
+# ECDSA over P-256 and the block cipher of the private area: neither is something to write by hand.
+p256 = "0.13"
+aes = "0.8"
 
 [dev-dependencies]
+# Verifies the signatures with another implementation than the one that makes them.
+ring = "0.17"
 # Tests only (owner, 2026-12-23): the client that drives the device. Not a dependency of the device (D3).
 tpmkit = { path = "../../../tpmkit/crates/tpmkit" }

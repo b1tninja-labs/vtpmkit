@@ -1,0 +1,576 @@
+//! ECC P-256 keys under the owner hierarchy: `TPM2_CreatePrimary`, `TPM2_Create`, `TPM2_Load` and `TPM2_Sign`.
+//!
+//! Basis: Library Rev 01.59 Part 3 12.1, 12.2, 20.2 and 24.1; Part 1 22.2 to 22.5 (the private area), 26.5 (Qualified
+//! Name), 27.8 (creation data); Part 2 `TPMT_PUBLIC`, `TPMA_OBJECT`, `TPMS_CREATION_DATA`, `TPMT_TK_CREATION`.
+//!
+//! Only two shapes of key are taken: a storage parent (restricted, decrypt, AES-128-CFB) and an unrestricted signing key
+//! (ECDSA with SHA-256). Both are `fixedTPM`, `fixedParent`, `sensitiveDataOrigin`, `userWithAuth` and `noDA`: there is
+//! no dictionary attack protection, so a key that asks for it is refused rather than left unprotected.
+//!
+//! The seed and proof of the owner hierarchy are random, held in memory, and lost with the device. A primary key is
+//! derived from the seed and the whole template by a derivation of this device's own; no other TPM derives the same key.
+
+use hmac::Mac;
+use p256::ecdsa::signature::hazmat::PrehashSigner;
+use p256::ecdsa::{Signature, SigningKey};
+
+use crate::codes::{
+    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_NULL, ALG_SHA256, ECC_NIST_P256, HT_TRANSIENT,
+    RC_ATTRIBUTES, RC_BINDING, RC_CURVE, RC_FAILURE, RC_HANDLE, RC_HASH, RC_INSUFFICIENT,
+    RC_INTEGRITY, RC_KDF, RC_KEY, RC_OBJECT_MEMORY, RC_REFERENCE_H0, RC_SCHEME, RC_SIZE,
+    RC_SYMMETRIC, RC_TICKET, RC_TYPE, RC_VALUE, RH_NULL, RH_OWNER, ST_CREATION, ST_HASHCHECK,
+    TRANSIENT_FIRST, in_handle, in_parameter,
+};
+use crate::crypto::{DIGEST, cfb, hash, hmac, kdfa, mac, random};
+use crate::wire::{buffer, end, push_buffer, take};
+
+/// Objects that can be loaded at once: the profile's minimum (PTP 1.05 4.1, `TPM_PT_HR_TRANSIENT_MIN`).
+const SLOTS: usize = 3;
+
+const FIXED_TPM: u32 = 1 << 1;
+const FIXED_PARENT: u32 = 1 << 4;
+const SENSITIVE_DATA_ORIGIN: u32 = 1 << 5;
+const USER_WITH_AUTH: u32 = 1 << 6;
+const NO_DA: u32 = 1 << 10;
+const RESTRICTED: u32 = 1 << 16;
+const DECRYPT: u32 = 1 << 17;
+const SIGN: u32 = 1 << 18;
+const COMMON: u32 = FIXED_TPM | FIXED_PARENT | SENSITIVE_DATA_ORIGIN | USER_WITH_AUTH | NO_DA;
+const STORAGE: u32 = COMMON | RESTRICTED | DECRYPT;
+const SIGNING: u32 = COMMON | SIGN;
+
+#[derive(Default)]
+pub(crate) struct Keys {
+    /// Made on first use.
+    owner: Option<Hierarchy>,
+    slots: [Option<Object>; SLOTS],
+}
+
+/// Says how many objects are loaded and nothing of what is in them: seeds, proofs, `authValue`s and private keys are not
+/// to leave the device, in a log either.
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let loaded = self.slots.iter().flatten().count();
+        f.debug_struct("Keys")
+            .field("loaded", &loaded)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Hierarchy {
+    seed: [u8; DIGEST],
+    proof: [u8; DIGEST],
+}
+
+struct Object {
+    name: Vec<u8>,
+    qualified_name: Vec<u8>,
+    auth: Vec<u8>,
+    kind: Kind,
+}
+
+enum Kind {
+    /// The `seedValue` that protects this parent's children.
+    Storage([u8; DIGEST]),
+    Signing {
+        key: Box<SigningKey>,
+        /// The key's public area names a scheme, so `inScheme` need not.
+        schemed: bool,
+    },
+}
+
+/// A `TPMT_PUBLIC` that this device takes.
+struct Public<'a> {
+    storage: bool,
+    schemed: bool,
+    /// Every octet before `unique`.
+    head: &'a [u8],
+    x: &'a [u8],
+    y: &'a [u8],
+}
+
+/// The authorized handle's entity: its Name and `authValue`.
+pub(crate) struct Entity {
+    pub(crate) name: Vec<u8>,
+    pub(crate) auth: Vec<u8>,
+}
+
+/// What a command returns besides its authorization.
+pub(crate) struct Output {
+    pub(crate) handle: Option<u32>,
+    pub(crate) parameters: Vec<u8>,
+}
+
+fn name_of(parts: &[&[u8]]) -> Vec<u8> {
+    [&ALG_SHA256.to_be_bytes()[..], &hash(parts)].concat()
+}
+
+/// Reads `TPMT_PUBLIC`, all of it, with errors about parameter `n`.
+fn public(octets: &[u8], n: u32) -> Result<Public<'_>, u32> {
+    let short = in_parameter(RC_INSUFFICIENT, n);
+    let bad = |code| in_parameter(code, n);
+    let mut from = octets;
+    let word = |from: &mut &[u8]| take(from).map(u16::from_be_bytes).ok_or(short);
+    if word(&mut from)? != ALG_ECC {
+        return Err(bad(RC_TYPE));
+    }
+    if word(&mut from)? != ALG_SHA256 {
+        return Err(bad(RC_HASH));
+    }
+    let attributes = u32::from_be_bytes(take(&mut from).ok_or(short)?);
+    let storage = match attributes {
+        STORAGE => true,
+        SIGNING => false,
+        _ => return Err(bad(RC_ATTRIBUTES)),
+    };
+    // No authorization policy: there are no policy sessions.
+    if !buffer(&mut from).ok_or(short)?.is_empty() {
+        return Err(bad(RC_VALUE));
+    }
+    let symmetric = word(&mut from)?;
+    if storage {
+        if symmetric != ALG_AES || word(&mut from)? != 128 || word(&mut from)? != ALG_CFB {
+            return Err(bad(RC_SYMMETRIC));
+        }
+    } else if symmetric != ALG_NULL {
+        return Err(bad(RC_SYMMETRIC));
+    }
+    let schemed = match word(&mut from)? {
+        ALG_NULL => false,
+        ALG_ECDSA if !storage => {
+            if word(&mut from)? != ALG_SHA256 {
+                return Err(bad(RC_HASH));
+            }
+            true
+        }
+        _ => return Err(bad(RC_SCHEME)),
+    };
+    if word(&mut from)? != ECC_NIST_P256 {
+        return Err(bad(RC_CURVE));
+    }
+    if word(&mut from)? != ALG_NULL {
+        return Err(bad(RC_KDF));
+    }
+    let head = octets.get(..octets.len() - from.len()).unwrap_or_default();
+    let x = buffer(&mut from).ok_or(short)?;
+    let y = buffer(&mut from).ok_or(short)?;
+    if x.len() > DIGEST || y.len() > DIGEST || !from.is_empty() {
+        return Err(bad(RC_SIZE));
+    }
+    Ok(Public {
+        storage,
+        schemed,
+        head,
+        x,
+        y,
+    })
+}
+
+/// The point of a private key, or nothing if the octets are not one.
+fn key_pair(private: &[u8]) -> Option<(SigningKey, [u8; DIGEST], [u8; DIGEST])> {
+    if private.len() != DIGEST {
+        return None;
+    }
+    let key = SigningKey::from_slice(private).ok()?;
+    let point = key.verifying_key().to_encoded_point(false);
+    let x = (*point.x()?).into();
+    let y = (*point.y()?).into();
+    Some((key, x, y))
+}
+
+/// The parameters that `TPM2_Create` and `TPM2_CreatePrimary` share.
+struct Creation<'a> {
+    auth: &'a [u8],
+    template: &'a [u8],
+    public: Public<'a>,
+    outside: &'a [u8],
+}
+
+fn creation(mut from: &[u8]) -> Result<Creation<'_>, u32> {
+    let short = |n| in_parameter(RC_INSUFFICIENT, n);
+    let mut sensitive = buffer(&mut from).ok_or(short(1))?;
+    let auth = buffer(&mut sensitive).ok_or(short(1))?;
+    let data = buffer(&mut sensitive).ok_or(short(1))?;
+    if !sensitive.is_empty() {
+        return Err(in_parameter(RC_SIZE, 1));
+    }
+    // An asymmetric key takes no data from the caller.
+    if !data.is_empty() {
+        return Err(in_parameter(RC_VALUE, 1));
+    }
+    let auth = trimmed(auth);
+    if auth.len() > DIGEST {
+        return Err(in_parameter(RC_SIZE, 1));
+    }
+    let template = buffer(&mut from).ok_or(short(2))?;
+    let public = public(template, 2)?;
+    let outside = buffer(&mut from).ok_or(short(3))?;
+    // sizeof(TPMT_HA) with the largest hash here, SHA-384.
+    if outside.len() > 50 {
+        return Err(in_parameter(RC_SIZE, 3));
+    }
+    // Creation PCR are not implemented.
+    if u32::from_be_bytes(take(&mut from).ok_or(short(4))?) != 0 {
+        return Err(in_parameter(RC_VALUE, 4));
+    }
+    end(from)?;
+    Ok(Creation {
+        auth,
+        template,
+        public,
+        outside,
+    })
+}
+
+/// An `authValue` without its trailing zeros (Part 1 19.6.4.3).
+pub(crate) fn trimmed(auth: &[u8]) -> &[u8] {
+    let kept = auth.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    auth.get(..kept).unwrap_or_default()
+}
+
+/// `outPublic`, `creationData`, `creationHash` and `creationTicket`, and the object's Name.
+fn created(
+    out: &mut Vec<u8>,
+    owner: Hierarchy,
+    public: &[u8],
+    parent: (u16, &[u8], &[u8]),
+    outside: &[u8],
+) -> Result<Vec<u8>, u32> {
+    let (parent_alg, parent_name, parent_qualified_name) = parent;
+    let name = name_of(&[public]);
+    // An empty PCR selection and its empty digest, then locality zero as a TPMA_LOCALITY.
+    let mut data = vec![0, 0, 0, 0, 0, 0, 1];
+    data.extend_from_slice(&parent_alg.to_be_bytes());
+    push_buffer(&mut data, parent_name);
+    push_buffer(&mut data, parent_qualified_name);
+    push_buffer(&mut data, outside);
+    let digest = hash(&[&data]);
+    let ticket = hmac(&owner.proof, &[&ST_CREATION.to_be_bytes(), &name, &digest])?;
+    push_buffer(out, public);
+    push_buffer(out, &data);
+    push_buffer(out, &digest);
+    out.extend_from_slice(&ST_CREATION.to_be_bytes());
+    out.extend_from_slice(&RH_OWNER.to_be_bytes());
+    push_buffer(out, &ticket);
+    Ok(name)
+}
+
+fn public_octets(head: &[u8], x: &[u8], y: &[u8]) -> Vec<u8> {
+    let mut out = head.to_vec();
+    push_buffer(&mut out, x);
+    push_buffer(&mut out, y);
+    out
+}
+
+/// The keys that protect one child of a storage parent (Part 1 22.4 and 22.5).
+fn protection(seed: &[u8], name: &[u8]) -> Result<([u8; 16], [u8; DIGEST]), u32> {
+    Ok((
+        kdfa(seed, "STORAGE", name, &[])?,
+        kdfa(seed, "INTEGRITY", &[], &[])?,
+    ))
+}
+
+/// A `TPM2B_PRIVATE`'s contents: the outer HMAC, the IV and the encrypted `TPM2B_SENSITIVE`.
+fn wrap(
+    seed: &[u8],
+    name: &[u8],
+    auth: &[u8],
+    seed_value: &[u8],
+    private: &[u8],
+) -> Result<Vec<u8>, u32> {
+    let mut area = ALG_ECC.to_be_bytes().to_vec();
+    push_buffer(&mut area, auth);
+    push_buffer(&mut area, seed_value);
+    push_buffer(&mut area, private);
+    let mut encrypted = Vec::new();
+    push_buffer(&mut encrypted, &area);
+    let (key, integrity) = protection(seed, name)?;
+    let iv = random::<16>()?;
+    cfb(key, iv, &mut encrypted, true);
+    let mut protected = Vec::new();
+    push_buffer(&mut protected, &iv);
+    protected.extend_from_slice(&encrypted);
+    let mut out = Vec::new();
+    push_buffer(&mut out, &hmac(&integrity, &[&protected, name])?);
+    out.extend_from_slice(&protected);
+    Ok(out)
+}
+
+/// The parts of a `TPMT_SENSITIVE`.
+struct Sensitive {
+    auth: Vec<u8>,
+    seed_value: Vec<u8>,
+    private: Vec<u8>,
+}
+
+/// The `authValue`, `seedValue` and private key out of what `wrap` made. The HMAC is checked before anything is read.
+fn unwrap(seed: &[u8], name: &[u8], mut from: &[u8]) -> Result<Sensitive, u32> {
+    let failed = in_parameter(RC_INTEGRITY, 1);
+    let outer = buffer(&mut from).ok_or(failed)?;
+    let (key, integrity) = protection(seed, name)?;
+    mac(&integrity, &[from, name])?
+        .verify_slice(outer)
+        .map_err(|_| failed)?;
+    let iv = buffer(&mut from)
+        .and_then(|iv| <[u8; 16]>::try_from(iv).ok())
+        .ok_or(failed)?;
+    let mut plain = from.to_vec();
+    cfb(key, iv, &mut plain, false);
+    let mut rest = plain.as_slice();
+    let mut area = buffer(&mut rest).ok_or(failed)?;
+    if take(&mut area).map(u16::from_be_bytes) != Some(ALG_ECC) {
+        return Err(failed);
+    }
+    let mut next = || buffer(&mut area).map(<[u8]>::to_vec).ok_or(failed);
+    let parts = Sensitive {
+        auth: next()?,
+        seed_value: next()?,
+        private: next()?,
+    };
+    if rest.is_empty() && area.is_empty() {
+        Ok(parts)
+    } else {
+        Err(failed)
+    }
+}
+
+/// Whether `inScheme` names a scheme: ECDSA with SHA-256, or `TPM_ALG_NULL`.
+fn scheme(from: &mut &[u8]) -> Result<bool, u32> {
+    let mut word = || {
+        take(from)
+            .map(u16::from_be_bytes)
+            .ok_or(in_parameter(RC_INSUFFICIENT, 2))
+    };
+    match word()? {
+        ALG_NULL => Ok(false),
+        ALG_ECDSA if word()? == ALG_SHA256 => Ok(true),
+        _ => Err(in_parameter(RC_SCHEME, 2)),
+    }
+}
+
+impl Keys {
+    fn object(&self, handle: u32) -> Option<&Object> {
+        let slot = usize::try_from(handle.checked_sub(TRANSIENT_FIRST)?).ok()?;
+        self.slots.get(slot)?.as_ref()
+    }
+
+    /// The entity named by the handle that a key command authorizes: the owner hierarchy, or a loaded object.
+    pub(crate) fn entity(&self, handle: u32, hierarchy: bool) -> Result<Entity, u32> {
+        if hierarchy {
+            // The owner hierarchy only; its authValue is empty, as nothing can change it.
+            return if handle == RH_OWNER {
+                Ok(Entity {
+                    name: handle.to_be_bytes().to_vec(),
+                    auth: Vec::new(),
+                })
+            } else {
+                Err(in_handle(RC_VALUE, 1))
+            };
+        }
+        if handle.to_be_bytes()[0] != HT_TRANSIENT {
+            return Err(in_handle(RC_VALUE, 1));
+        }
+        let object = self.object(handle).ok_or(RC_REFERENCE_H0)?;
+        Ok(Entity {
+            name: object.name.clone(),
+            auth: object.auth.clone(),
+        })
+    }
+
+    fn load_into_slot(&mut self, object: Object) -> Result<u32, u32> {
+        let (handle, slot) = (TRANSIENT_FIRST..)
+            .zip(self.slots.iter_mut())
+            .find(|(_, slot)| slot.is_none())
+            .ok_or(RC_OBJECT_MEMORY)?;
+        *slot = Some(object);
+        Ok(handle)
+    }
+
+    fn owner(&mut self) -> Result<Hierarchy, u32> {
+        let owner = match self.owner {
+            Some(owner) => owner,
+            None => Hierarchy {
+                seed: random()?,
+                proof: random()?,
+            },
+        };
+        self.owner = Some(owner);
+        Ok(owner)
+    }
+
+    pub(crate) fn create_primary(&mut self, parameters: &[u8]) -> Result<Output, u32> {
+        let wanted = creation(parameters)?;
+        let owner = self.owner()?;
+        // All of the template, unique included, and nothing else that the caller chose.
+        let template = hash(&[wanted.template]);
+        let (key, x, y) = (0u32..16)
+            .find_map(|counter| {
+                let private: [u8; DIGEST] = kdfa(
+                    &owner.seed,
+                    "vtpm primary",
+                    &template,
+                    &counter.to_be_bytes(),
+                )
+                .ok()?;
+                key_pair(&private)
+            })
+            .ok_or(RC_FAILURE)?;
+        let kind = if wanted.public.storage {
+            Kind::Storage(kdfa(&owner.seed, "vtpm seedValue", &template, &[])?)
+        } else {
+            Kind::Signing {
+                key: Box::new(key),
+                schemed: wanted.public.schemed,
+            }
+        };
+        let public = public_octets(wanted.public.head, &x, &y);
+        let hierarchy = RH_OWNER.to_be_bytes();
+        let mut out = Vec::new();
+        let parent = (ALG_NULL, &hierarchy[..], &hierarchy[..]);
+        let name = created(&mut out, owner, &public, parent, wanted.outside)?;
+        push_buffer(&mut out, &name);
+        let handle = self.load_into_slot(Object {
+            qualified_name: name_of(&[&hierarchy, &name]),
+            name,
+            auth: wanted.auth.to_vec(),
+            kind,
+        })?;
+        Ok(Output {
+            handle: Some(handle),
+            parameters: out,
+        })
+    }
+
+    pub(crate) fn create(&mut self, parent: u32, parameters: &[u8]) -> Result<Output, u32> {
+        let owner = self.owner()?;
+        let parent = self.object(parent).ok_or(RC_REFERENCE_H0)?;
+        let Kind::Storage(seed) = &parent.kind else {
+            return Err(in_handle(RC_TYPE, 1));
+        };
+        let wanted = creation(parameters)?;
+        let (private, x, y) = loop {
+            let private = random::<DIGEST>()?;
+            // Fails only for zero or a value not below the order of the curve.
+            if let Some((_, x, y)) = key_pair(&private) {
+                break (private, x, y);
+            }
+        };
+        let public = public_octets(wanted.public.head, &x, &y);
+        let seed_value = if wanted.public.storage {
+            random::<DIGEST>()?.to_vec()
+        } else {
+            Vec::new()
+        };
+        let wrapped = wrap(
+            seed,
+            &name_of(&[&public]),
+            wanted.auth,
+            &seed_value,
+            &private,
+        )?;
+        let mut out = Vec::new();
+        push_buffer(&mut out, &wrapped);
+        let parent = (
+            ALG_SHA256,
+            parent.name.as_slice(),
+            parent.qualified_name.as_slice(),
+        );
+        created(&mut out, owner, &public, parent, wanted.outside)?;
+        Ok(Output {
+            handle: None,
+            parameters: out,
+        })
+    }
+
+    pub(crate) fn load(&mut self, parent: u32, mut parameters: &[u8]) -> Result<Output, u32> {
+        let parent = self.object(parent).ok_or(RC_REFERENCE_H0)?;
+        let Kind::Storage(seed) = &parent.kind else {
+            return Err(in_handle(RC_TYPE, 1));
+        };
+        let wrapped = buffer(&mut parameters).ok_or(in_parameter(RC_INSUFFICIENT, 1))?;
+        let octets = buffer(&mut parameters).ok_or(in_parameter(RC_INSUFFICIENT, 2))?;
+        end(parameters)?;
+        let area = public(octets, 2)?;
+        let name = name_of(&[octets]);
+        let Sensitive {
+            auth,
+            seed_value,
+            private,
+        } = unwrap(seed, &name, wrapped)?;
+        let binding = in_parameter(RC_BINDING, 1);
+        let (key, x, y) = key_pair(&private).ok_or(binding)?;
+        if area.x != x || area.y != y {
+            return Err(binding);
+        }
+        let kind = if area.storage {
+            Kind::Storage(seed_value.try_into().map_err(|_| binding)?)
+        } else {
+            Kind::Signing {
+                key: Box::new(key),
+                schemed: area.schemed,
+            }
+        };
+        let qualified_name = name_of(&[&parent.qualified_name, &name]);
+        let mut out = Vec::new();
+        push_buffer(&mut out, &name);
+        let handle = self.load_into_slot(Object {
+            name,
+            qualified_name,
+            auth,
+            kind,
+        })?;
+        Ok(Output {
+            handle: Some(handle),
+            parameters: out,
+        })
+    }
+
+    /// `TPM2_Sign` with an unrestricted key, so the ticket has to be the null one.
+    pub(crate) fn sign(&self, handle: u32, mut parameters: &[u8]) -> Result<Output, u32> {
+        let object = self.object(handle).ok_or(RC_REFERENCE_H0)?;
+        let Kind::Signing { key, schemed } = &object.kind else {
+            return Err(in_handle(RC_KEY, 1));
+        };
+        let digest = buffer(&mut parameters).ok_or(in_parameter(RC_INSUFFICIENT, 1))?;
+        if digest.len() != DIGEST {
+            return Err(in_parameter(RC_SIZE, 1));
+        }
+        // A key's own scheme is ECDSA with SHA-256 or none; either way that is what inScheme may say. With no scheme in
+        // the key, inScheme has to name one.
+        let named = scheme(&mut parameters)?;
+        let short = in_parameter(RC_INSUFFICIENT, 3);
+        let tag = u16::from_be_bytes(take(&mut parameters).ok_or(short)?);
+        let hierarchy = u32::from_be_bytes(take(&mut parameters).ok_or(short)?);
+        let proof = buffer(&mut parameters).ok_or(short)?;
+        if tag != ST_HASHCHECK || hierarchy != RH_NULL || !proof.is_empty() {
+            return Err(in_parameter(RC_TICKET, 3));
+        }
+        end(parameters)?;
+        if !named && !schemed {
+            return Err(in_parameter(RC_SCHEME, 2));
+        }
+        let signature: Signature = key.sign_prehash(digest).map_err(|_| RC_FAILURE)?;
+        let (r, s) = signature.split_bytes();
+        let mut out = ALG_ECDSA.to_be_bytes().to_vec();
+        out.extend_from_slice(&ALG_SHA256.to_be_bytes());
+        push_buffer(&mut out, &r);
+        push_buffer(&mut out, &s);
+        Ok(Output {
+            handle: None,
+            parameters: out,
+        })
+    }
+
+    /// `TPM2_FlushContext` of a loaded object.
+    pub(crate) fn flush(&mut self, handle: u32) -> Result<(), u32> {
+        let slot = handle
+            .checked_sub(TRANSIENT_FIRST)
+            .and_then(|n| usize::try_from(n).ok());
+        let slot = slot
+            .and_then(|n| self.slots.get_mut(n))
+            .filter(|slot| slot.is_some());
+        *slot.ok_or(in_parameter(RC_HANDLE, 1))? = None;
+        Ok(())
+    }
+}

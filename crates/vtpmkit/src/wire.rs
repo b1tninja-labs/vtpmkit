@@ -29,3 +29,19 @@ pub(crate) const fn end(rest: &[u8]) -> Result<(), u32> {
 pub(crate) fn length(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
+
+/// The contents of a `TPM2B`.
+pub(crate) fn buffer<'a>(from: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let size = take(from).map(u16::from_be_bytes)?;
+    take_slice(from, usize::from(size))
+}
+
+/// Appends a `TPM2B`. Everything the device writes this way is far shorter than the size field allows.
+pub(crate) fn push_buffer(out: &mut Vec<u8>, contents: &[u8]) {
+    out.extend_from_slice(
+        &u16::try_from(contents.len())
+            .unwrap_or(u16::MAX)
+            .to_be_bytes(),
+    );
+    out.extend_from_slice(contents);
+}

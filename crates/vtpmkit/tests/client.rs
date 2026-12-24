@@ -200,7 +200,7 @@ fn what_is_not_implemented_is_refused() {
         }
     );
     assert_eq!(
-        send(&mut wire, CommandCode::CREATE, &[]),
+        send(&mut wire, CommandCode::NV_READ, &[]),
         Err(ResponseCode::COMMAND_CODE)
     );
     // A sessions tag, by hand: the device has no sessions yet.

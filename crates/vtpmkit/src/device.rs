@@ -11,7 +11,8 @@
 //!
 //! Gaps against those clauses, all deliberate for now:
 //!
-//! - A session only authorizes `TPM2_PCR_Extend`: elsewhere a sessions tag is refused with `TPM_RC_AUTH_CONTEXT`,
+//! - A session only authorizes (`TPM2_PCR_Extend` and the key commands of `keys.rs`): elsewhere a sessions tag is
+//!   refused with `TPM_RC_AUTH_CONTEXT`,
 //!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
 //!   SHA-256 only; there are no policy sessions and no parameter encryption (see `session.rs`).
 //! - PCR banks cannot be reallocated, and `TPM2_PCR_Reset` and `TPM2_PCR_Event` are not implemented.
@@ -21,11 +22,13 @@
 //! - No Failure mode, localities or self test.
 
 use crate::codes::{
-    CAP_TPM_PROPERTIES, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_PCR_EXTEND, CC_PCR_READ,
-    CC_START_AUTH_SESSION, CC_STARTUP, RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG,
-    RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE,
-    RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, in_handle, in_parameter,
+    CAP_TPM_PROPERTIES, CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_LOAD,
+    CC_PCR_EXTEND, CC_PCR_READ, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, HT_TRANSIENT,
+    RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_INITIALIZE,
+    RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS,
+    SU_CLEAR, in_handle, in_parameter,
 };
+use crate::keys::{Entity, Keys, Output};
 use crate::pcr::{self, Pcrs};
 use crate::session::Sessions;
 use crate::wire::{end, length, take};
@@ -59,6 +62,7 @@ pub struct Device {
     started: bool,
     pcrs: Pcrs,
     sessions: Sessions,
+    keys: Keys,
 }
 
 impl Device {
@@ -99,7 +103,11 @@ impl Device {
             | CC_PCR_READ
             | CC_PCR_EXTEND
             | CC_START_AUTH_SESSION
-            | CC_FLUSH_CONTEXT),
+            | CC_FLUSH_CONTEXT
+            | CC_CREATE_PRIMARY
+            | CC_CREATE
+            | CC_LOAD
+            | CC_SIGN),
         ) = code
         else {
             return Err(RC_COMMAND_CODE);
@@ -107,8 +115,11 @@ impl Device {
         if !self.started && code != CC_STARTUP {
             return Err(RC_INITIALIZE);
         }
-        if code == CC_PCR_EXTEND {
-            return self.pcr_extend(tag, rest);
+        if matches!(
+            code,
+            CC_PCR_EXTEND | CC_CREATE_PRIMARY | CC_CREATE | CC_LOAD | CC_SIGN
+        ) {
+            return self.authorized(tag, code, rest);
         }
         if tag == ST_SESSIONS {
             return Err(RC_AUTH_CONTEXT);
@@ -117,33 +128,70 @@ impl Device {
             CC_STARTUP => self.startup(rest),
             CC_PCR_READ => self.pcrs.read(rest),
             CC_START_AUTH_SESSION => self.sessions.start(rest),
-            CC_FLUSH_CONTEXT => self.sessions.flush(rest),
+            CC_FLUSH_CONTEXT => self.flush(rest),
             _ => get_capability(rest),
         }
         .map(Reply::Plain)
     }
 
-    /// `TPM2_PCR_Extend`: one handle, which needs authorization, then the digests.
-    fn pcr_extend(&mut self, tag: u16, mut rest: &[u8]) -> Result<Reply, u32> {
+    /// A command with one handle, which needs authorization.
+    fn authorized(&mut self, tag: u16, code: u32, mut rest: &[u8]) -> Result<Reply, u32> {
         let handle = take(&mut rest)
             .map(u32::from_be_bytes)
             .ok_or(in_handle(RC_INSUFFICIENT, 1))?;
-        let index = match handle {
-            RH_NULL => None,
-            index if index < pcr::COUNT => Some(index),
-            _ => return Err(in_handle(RC_VALUE, 1)),
+        let entity = match code {
+            // The Name of a PCR is its handle, and its authValue is empty (PTP 1.05 4.6).
+            CC_PCR_EXTEND if handle == RH_NULL || handle < pcr::COUNT => Entity {
+                name: handle.to_be_bytes().to_vec(),
+                auth: Vec::new(),
+            },
+            CC_PCR_EXTEND => return Err(in_handle(RC_VALUE, 1)),
+            _ => self.keys.entity(handle, code == CC_CREATE_PRIMARY)?,
         };
         if tag != ST_SESSIONS {
             return Err(RC_AUTH_MISSING);
         }
-        // The Name of a PCR is its handle.
-        let authorization =
+        let authorization = self
+            .sessions
+            .authorize(&mut rest, code, &entity.name, &entity.auth)?;
+        let output = match code {
+            CC_CREATE_PRIMARY => self.keys.create_primary(rest)?,
+            CC_CREATE => self.keys.create(handle, rest)?,
+            CC_LOAD => self.keys.load(handle, rest)?,
+            CC_SIGN => self.keys.sign(handle, rest)?,
+            _ => {
+                let index = (handle != RH_NULL).then_some(handle);
+                self.pcrs.extend(index, rest)?;
+                Output {
+                    handle: None,
+                    parameters: Vec::new(),
+                }
+            }
+        };
+        let session =
             self.sessions
-                .authorize(&mut rest, CC_PCR_EXTEND, &handle.to_be_bytes())?;
-        self.pcrs.extend(index, rest)?;
-        let session = self.sessions.acknowledge(authorization, CC_PCR_EXTEND)?;
-        // parameterSize, of no parameters, and the session.
-        Ok(Reply::Authorized([&[0; 4][..], &session].concat()))
+                .acknowledge(authorization, code, &output.parameters, &entity.auth)?;
+        // The response handle, parameterSize, the parameters and the session.
+        let mut reply = output
+            .handle
+            .map_or_else(Vec::new, |h| h.to_be_bytes().to_vec());
+        reply.extend_from_slice(&length(output.parameters.len()).to_be_bytes());
+        reply.extend_from_slice(&output.parameters);
+        reply.extend_from_slice(&session);
+        Ok(Reply::Authorized(reply))
+    }
+
+    /// `TPM2_FlushContext`: a session or a loaded object, named by a parameter.
+    fn flush(&mut self, mut parameters: &[u8]) -> Result<Vec<u8>, u32> {
+        let handle = take(&mut parameters).map(u32::from_be_bytes);
+        let handle = handle.ok_or(in_parameter(RC_INSUFFICIENT, 1))?;
+        end(parameters)?;
+        if handle.to_be_bytes()[0] == HT_TRANSIENT {
+            self.keys.flush(handle)?;
+        } else {
+            self.sessions.flush(handle)?;
+        }
+        Ok(Vec::new())
     }
 
     fn startup(&mut self, mut parameters: &[u8]) -> Result<Vec<u8>, u32> {
@@ -168,7 +216,7 @@ impl Device {
 enum Reply {
     /// Response parameters, with no sessions.
     Plain(Vec<u8>),
-    /// `parameterSize`, parameters and the session's answer.
+    /// Any response handle, `parameterSize`, parameters and the session's answer.
     Authorized(Vec<u8>),
 }
 

@@ -1,7 +1,9 @@
 //! A software TPM 2.0 device that answers tpmkit's command stream, for virtual-TPM work with Hyper-V guests and passkey and key-attestation tests
 
 mod codes;
+mod crypto;
 mod device;
+mod keys;
 mod pcr;
 mod session;
 mod wire;
