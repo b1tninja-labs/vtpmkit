@@ -18,7 +18,7 @@ Superseded 2026-12-20 by the check below; the 2026-12-15 claim in `tpmkit/docs/s
   `ptp-r43`. This agrees with `tpmkit/docs/sources.md` (25 PDFs, imported 2026-12-15), except that the revision
   tpmkit calls "01.83" appears here as `r183` and Version 184 is served as well. I did not enumerate all 25.
   **Missed on 2026-12-20, found 2026-12-23:** Rev 01.59 is served too: `tpm2-r159-part1`, `-part2`, `-part3` (2019-11,
-  `superseded`, retrieved 2026-12-17) and `tpm2-r159-errata18` (Errata 1.8). Part 4 of 01.59 was not looked for. None of
+  `superseded`, retrieved 2026-12-17) and `tpm2-r159-errata18` (Errata 1.8). Part 4 of 01.59 (text and code) was found locally on 2026-12-23 and has not been read for these rungs. None of
   their text has been read for the rungs below.
 - **ISO/IEC 11889:2015 is served**: `iso:11889-1@2015` to `iso:11889-4@2015` (`iso_docs`; Part 3 has 484 pages).
   Part 1 is marked "Corrected version".
@@ -334,6 +334,49 @@ available; the 01.59 files were retrieved on 2026-12-17. Before building: compar
 read here, since every section cited for rungs 1 to 5 is 01.38. `TPM2_SignDigest` is new in Version 185, so signing on
 this baseline is `TPM2_Sign`.
 
+### Checked against 01.59 (2026-12-23)
+
+The clauses cited above for rungs 0 to 6 were compared between 01.38 and 01.59 by a script diff of the extracted corpus
+text, by subagents, with errata 1.8 searched by heading and keyword. This is a comparison, not a fresh read; no page
+images, no detailed actions or Part 4 code. Line numbers below are in the `tpm2-r159-*` corpus files. Statements above
+that cite 01.38 or errata 1.16 hold for 01.59 except as listed here.
+
+**Clause numbers** cited in Part 1 and Part 3 are unchanged. **Table numbers** moved: Part 2 Tables 39 to 40, 44 to 45,
+68 to 73, 72 to 79, 85 to 92, 86 to 93, 94 to 101, 101 to 109, 102 to 110, 103 to 111, 105 to 113, 109 to 118, 110 to
+119; Tables 13 to 16, 19, 20, 22 and 23 keep theirs (Table 16 is now pp. 39-43). The PCR, Sign and CreatePrimary command
+tables in Part 3 move by 7.
+
+**Errata 1.16 already in the 01.59 text:** 2.6, 2.10, 2.21, 2.22, 2.27, 2.28, 2.32, 2.36, 2.37.2, 2.37.3, 2.37.4.
+**Errata 1.8 2.1** (lines 159-181) sets the spec date to year 2026, day 32, meaning the latest behaviour-changing errata
+a TPM follows; the development chip reports 2020-06-18.
+
+**Changed against 01.38:**
+
+- Part 3 9.3 Startup and 9.4 Shutdown add handling for the optional ACT timers; errata 1.8 2.3 clears the signaled
+  state on Reset and Restart.
+- Part 3 30.2 GetCapability adds `TPM_CAP_ACT` (optional, with ACT) and states what Failure mode may answer.
+- Part 3 11.1 StartAuthSession: a salt key without `decrypt` is `TPM_RC_ATTRIBUTES`, a wrong scheme `TPM_RC_VALUE`
+  (`TPM_RC_SCHEME` acceptable).
+- Part 3 12.1 Create: a data object with `sign` and `decrypt` both clear or both set and a non-null scheme is
+  `TPM_RC_SCHEME`.
+- Part 3 20.2 Sign: a key with `x509sign` is refused with `TPM_RC_ATTRIBUTES`.
+- Part 3 22.1: an extend counts once per bank in the PCR update counter, a multi-bank reset once.
+- Part 1 19.6 (lines 7420-7443): for a policy session `authValue` is in the HMAC key only if `isAuthValueNeeded` is set,
+  whatever the binding.
+- Part 1 19.8: failedTries may be bumped after a non-orderly restart only when a protected object was accessed.
+- Part 1 21.1 NOTE 1: a policy session used for parameter encryption includes `authValue` even without
+  `TPM2_PolicyAuthValue`.
+
+**So two changes this file attributes to Version 185 already apply to 01.59:** the `decrypt` requirement on a salt key,
+and which policy sessions use `authValue`.
+
+**Open points:** the salted and bound policy HMAC key is mostly settled by the 19.6 rule, though its own subsection
+(eq. 27, lines 7600-7610) still says "if required". `TPM_RC_POLICY` against `TPM_RC_POLICY_FAIL`, `continueSession`
+wording (lines 6866 and 6890) and the unrecognised-tag conflict are unchanged.
+
+**Not checked:** errata 1.16 reference-code items 2.3, 2.12, 2.15, 2.31 and 2.35; Part 3 22.3 and 22.5 to 22.7, policy
+and NV commands; Part 2 key structures.
+
 ## Reading log
 
 | Date | What | Result |
@@ -344,3 +387,4 @@ this baseline is `TPM2_Sign`.
 | 2026-12-21 | `tcg_read`, `iso_read` (four subagents): r138 Part 2 6.6.1, Tables 13-16, 19, 68; Part 3 5.5-5.7, 9.2, 9.3 rest, 9.4, 10.1, 10.2, 30.2, Tables 3-4 raw check; Part 1 11.2, 18.1-18.8, 37.4; errata 1.16 2.6, 2.10, 2.32, 2.33, 2.36-2.38; v185 comparison; ISO 11889-2 7.6.3 | see "Further reading"; three statements of 2026-12-20 corrected |
 | 2026-12-23 | local corpus and `pdftotext -raw` (four subagents): r138 Part 2 Tables 6 to 110 as listed (16 whole), Part 3 Tables 4, 9, 10, PCR, session and key commands, Part 1 14, 17, 19, 21, 23.7, 26, 27, 37; errata 1.16; v185 counterparts in part | see "Reading for rungs 1 to 5" |
 | 2026-12-23 | `tcg_info` r159 Parts 1-3, `tcg_search` for r159 errata, `ptp-1.05` section 1; `tpmtool` output supplied by the owner | 01.59 served; see "01.59 and the owner's chip" |
+| 2026-12-23 | Script diff of 01.38 and 01.59 clauses cited for rungs 0 to 6, errata 1.8 by heading | No clause renumbered in Part 1 or 3; table numbers moved; see "Checked against 01.59" |
