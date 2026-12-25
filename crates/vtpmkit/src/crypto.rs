@@ -1,7 +1,7 @@
 //! The primitives: random octets, SHA-256, its HMAC, `KDFa` and CFB over AES-128.
 //!
 //! Basis: Library Rev 01.59 Part 1 11.4.10.2 (`KDFa`: counter, label with its terminating zero, `contextU`, `contextV`,
-//! the number of bits) and 22.4 (CFB). The unit tests compare the two constructions with `tpmkit`'s.
+//! the number of bits) and 22.4 (CFB). `tests/crypto.rs` compares the two constructions with `tpmkit`'s.
 
 use aes::Aes128;
 use aes::cipher::{BlockEncrypt, KeyInit};
@@ -75,86 +75,5 @@ pub(crate) fn cfb(key: [u8; 16], iv: [u8; 16], data: &mut [u8], encrypt: bool) {
             *octet ^= key;
             *next = if encrypt { *octet } else { before };
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use aes::Aes128;
-    use aes::cipher::{BlockEncrypt, KeyInit};
-    use tpmkit::constants::Alg;
-    use tpmkit::crypto::{AES_BLOCK_SIZE, Crypto, CryptoError, cfb128_decrypt, cfb128_encrypt};
-
-    /// `tpmkit`'s constructions over the same hash and cipher: the constructions are what is compared.
-    struct Backend;
-
-    impl Crypto for Backend {
-        fn digest_size(&self, _: Alg) -> Result<usize, CryptoError> {
-            Ok(super::DIGEST)
-        }
-
-        fn hash(&self, _: Alg, parts: &[&[u8]], out: &mut [u8]) -> Result<(), CryptoError> {
-            out.copy_from_slice(&super::hash(parts));
-            Ok(())
-        }
-
-        fn hmac(
-            &self,
-            _: Alg,
-            key: &[u8],
-            parts: &[&[u8]],
-            out: &mut [u8],
-        ) -> Result<(), CryptoError> {
-            out.copy_from_slice(&super::hmac(key, parts).map_err(|_| CryptoError::Backend)?);
-            Ok(())
-        }
-
-        fn aes_encrypt_block(
-            &self,
-            key: &[u8],
-            block: &mut [u8; AES_BLOCK_SIZE],
-        ) -> Result<(), CryptoError> {
-            let cipher = Aes128::new_from_slice(key).map_err(|_| CryptoError::InvalidKeyLength)?;
-            cipher.encrypt_block(block.into());
-            Ok(())
-        }
-
-        fn random(&mut self, _: &mut [u8]) -> Result<(), CryptoError> {
-            Err(CryptoError::RandomFailed)
-        }
-    }
-
-    #[test]
-    fn kdfa_agrees_with_tpmkit() {
-        let mut theirs = [0; 16];
-        tpmkit::crypto::kdfa(
-            &Backend,
-            Alg::SHA256,
-            b"seed",
-            b"STORAGE",
-            b"u",
-            b"v",
-            128,
-            &mut theirs,
-        )
-        .unwrap();
-        assert_eq!(
-            super::kdfa::<16>(b"seed", "STORAGE", b"u", b"v").unwrap(),
-            theirs
-        );
-    }
-
-    #[test]
-    fn cfb_agrees_with_tpmkit_both_ways() {
-        let (key, iv) = ([1; 16], [2; 16]);
-        let plain: Vec<u8> = (0..50).collect();
-        let mut ours = plain.clone();
-        super::cfb(key, iv, &mut ours, true);
-        let mut theirs = plain.clone();
-        cfb128_encrypt(&Backend, &key, &iv, &mut theirs).unwrap();
-        assert_eq!(ours, theirs);
-        super::cfb(key, iv, &mut ours, false);
-        cfb128_decrypt(&Backend, &key, &iv, &mut theirs).unwrap();
-        assert_eq!((ours, theirs), (plain.clone(), plain));
     }
 }
