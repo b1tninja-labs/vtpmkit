@@ -1,4 +1,4 @@
-//! ROADMAP rung 3: PCR read and extend, with `tpmkit` building the commands and splitting the responses.
+//! ROADMAP rung 3: PCR read and extend, and PCR reset, with `tpmkit` building the commands and splitting the responses.
 //!
 //! The extended values were computed outside the device (Python `hashlib`: SHA-256 of the old value and the digest) and
 //! are written here as constants. Nothing is a result about any other TPM.
@@ -372,4 +372,83 @@ fn a_read_of_two_banks_shares_the_eight() {
     // The bank's reset value is as long as its digest.
     let (_, values) = read_banks(&mut device, &[(Alg::SHA384, [0, 0, 0x02])]);
     assert_eq!(values, ["ff".repeat(48)]);
+}
+
+fn reset_with(
+    device: &mut Device,
+    pcr: u32,
+    auth: AuthorizationCommand<'_>,
+    parameters: &[u8],
+) -> Result<Vec<u8>, ResponseCode> {
+    let code = CommandCode::PCR_RESET;
+    run(
+        device,
+        SessionsTag::Sessions,
+        code,
+        &[pcr],
+        &[auth],
+        parameters,
+    )
+}
+
+fn reset(device: &mut Device, pcr: u32) -> Result<Vec<u8>, ResponseCode> {
+    reset_with(device, pcr, password(&[]), &[])
+}
+
+#[test]
+fn a_reset_zeroes_the_pcr_in_both_banks_and_is_not_counted() {
+    let mut device = started();
+    let both = digest_list(&[(Alg::SHA384, 0x22, 48), (Alg::SHA256, 0x11, 32)]);
+    for pcr in [0, 16, 23] {
+        extend_with(&mut device, pcr, password(&[]), &both).unwrap();
+    }
+    let counter = read(&mut device, [0; 3]).0;
+    for pcr in [16, 23] {
+        assert_eq!(reset(&mut device, pcr), Ok(Vec::new()));
+        assert_eq!(value(&mut device, pcr), "00".repeat(32));
+        let mut bits = [0; 3];
+        bits[2] = 1 << (pcr % 8);
+        let (_, values) = read_banks(&mut device, &[(Alg::SHA384, bits)]);
+        assert_eq!(values, ["00".repeat(48)]);
+    }
+    assert_eq!(value(&mut device, 0), ONCE, "another PCR is left alone");
+    assert_eq!(read(&mut device, [0; 3]).0, counter);
+}
+
+#[test]
+fn only_pcr_16_and_23_can_be_reset() {
+    let mut device = started();
+    extend(&mut device, 0).unwrap();
+    for pcr in (0..24).filter(|pcr| ![16, 23].contains(pcr)) {
+        let before = value(&mut device, pcr);
+        assert_eq!(
+            reset(&mut device, pcr),
+            Err(ResponseCode::LOCALITY),
+            "PCR {pcr}"
+        );
+        assert_eq!(value(&mut device, pcr), before, "PCR {pcr}");
+    }
+}
+
+#[test]
+fn a_refused_reset_changes_nothing() {
+    let mut device = started();
+    extend(&mut device, 16).unwrap();
+    let name = |code: ResponseCode| code.base_name().unwrap().to_owned();
+    for handle in [24, PermanentHandle::NULL.0] {
+        assert_eq!(
+            name(reset(&mut device, handle).unwrap_err()),
+            "TPM_RC_VALUE"
+        );
+    }
+    let code = reset_with(&mut device, 16, password(b"x"), &[]).unwrap_err();
+    assert_eq!(name(code), "TPM_RC_BAD_AUTH");
+    let code = reset_with(&mut device, 16, password(&[]), &[0]).unwrap_err();
+    assert_eq!(name(code), "TPM_RC_SIZE");
+    let code = CommandCode::PCR_RESET;
+    assert_eq!(
+        run(&mut device, SessionsTag::NoSessions, code, &[16], &[], &[]),
+        Err(ResponseCode::AUTH_MISSING)
+    );
+    assert_eq!(value(&mut device, 16), ONCE);
 }

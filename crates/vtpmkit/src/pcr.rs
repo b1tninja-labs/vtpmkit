@@ -1,7 +1,9 @@
-//! The PCRs: a SHA-256 and a SHA-384 bank of 24 each, `TPM2_PCR_Read` and `TPM2_PCR_Extend`.
+//! The PCRs: a SHA-256 and a SHA-384 bank of 24 each, `TPM2_PCR_Read`, `TPM2_PCR_Extend`, `TPM2_PCR_Reset`,
+//! and what `TPM2_Startup` restores.
 //!
-//! Basis: Library Rev 01.59 Part 3 22.1, 22.2 and 22.4, and Part 2 Tables 45, 79, 93, 109, 110 and 111; the count, reset
-//! values, extendable and uncounted PCRs are those of PC Client PTP 1.05 4.6 and Tables 6 and 7, taken at locality 0.
+//! Basis: Library Rev 01.59 Part 3 9.3, 9.4, 22.1, 22.2, 22.4 and 22.8, and Part 2 Tables 45, 79, 93, 109, 110 and 111;
+//! the count, reset values, extendable, uncounted, resettable and saved PCRs are those of PC Client PTP 1.05 4.6 and
+//! Tables 6 and 7, taken at locality 0.
 
 use sha2::{Digest, Sha256, Sha384};
 
@@ -73,7 +75,17 @@ impl Bank {
     }
 }
 
-#[derive(Debug)]
+/// Whether a change to this PCR advances the update counter (PTP 1.05 Table 6, `TPM_PT_PCR_NO_INCREMENT`).
+const fn counted(index: u32) -> bool {
+    !matches!(index, 16 | 21..=23)
+}
+
+/// Whether `TPM2_Shutdown(STATE)` preserves this PCR for TPM Resume (PTP 1.05 Table 6, `TPM_PT_PCR_SAVE`).
+const fn state_saved(index: u32) -> bool {
+    index < 16
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct Pcrs {
     /// Indexed by `Bank`; each value is as long as the bank's digest.
     banks: [[Vec<u8>; COUNT as usize]; Bank::COUNT],
@@ -113,8 +125,6 @@ impl Pcrs {
         if (17..=22).contains(&index) {
             return Err(RC_LOCALITY);
         }
-        // PTP 1.05 Table 6, TPM_PT_PCR_NO_INCREMENT.
-        let counted = !matches!(index, 16 | 21..=23);
         for (bank, digest) in digests {
             let value = self
                 .banks
@@ -123,11 +133,59 @@ impl Pcrs {
             let Some(value) = value else { continue };
             *value = bank.extend(value, digest);
             // Once for each extend, so two digests for one bank count twice (Part 3 code, `TPM2_PCR_Extend`).
-            if counted {
+            if counted(index) {
                 self.update_counter = self.update_counter.wrapping_add(1);
             }
         }
         Ok(())
+    }
+
+    /// `TPM2_PCR_Reset` on an authorized handle already known to be a PCR.
+    pub(crate) fn reset(&mut self, index: u32, parameters: &[u8]) -> Result<(), u32> {
+        end(parameters)?;
+        // PTP 1.05 Table 6: from locality 0 only these two can be reset.
+        if !matches!(index, 16 | 23) {
+            return Err(RC_LOCALITY);
+        }
+        for bank in &mut self.banks {
+            if let Some(value) = usize::try_from(index).ok().and_then(|i| bank.get_mut(i)) {
+                value.fill(0);
+            }
+        }
+        // Once, however many banks (Part 3 22.1). Both PCRs above are uncounted, so today it never does.
+        if counted(index) {
+            self.update_counter = self.update_counter.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    /// The PCRs after a TPM Restart (`resume` false) or Resume from the state `self` that was saved.
+    ///
+    /// The counter carries on from the saved value and advances once for each counted PCR that is set to its initial
+    /// value, as the reference code's `PCRStartup` does; Part 3 does not settle that against once for the command.
+    pub(crate) fn started_from(&self, resume: bool) -> Self {
+        let mut next = Self {
+            update_counter: self.update_counter,
+            ..Self::default()
+        };
+        for (index, i) in (0..COUNT).zip(0..) {
+            if resume && state_saved(index) {
+                for (to, from) in next.banks.iter_mut().zip(&self.banks) {
+                    if let (Some(to), Some(from)) = (to.get_mut(i), from.get(i)) {
+                        to.clone_from(from);
+                    }
+                }
+            } else if counted(index) {
+                next.update_counter = next.update_counter.wrapping_add(1);
+            }
+        }
+        next
+    }
+
+    /// Whether what a `TPM2_Shutdown(STATE)` saved as `saved` is still what it would save now. Every saved PCR is a
+    /// counted one, so the counter alone tells.
+    pub(crate) fn unchanged_since(&self, saved: &Self) -> bool {
+        self.update_counter == saved.update_counter
     }
 
     /// `TPM2_PCR_Read`.

@@ -10,7 +10,7 @@
 //! assert_eq!(response, [0x80, 0x01, 0, 0, 0, 10, 0, 0, 0, 0]);
 //! ```
 //!
-//! Implemented: `TPM2_Startup`, `GetCapability` (TPM properties), `PCR_Read`, `PCR_Extend`, `StartAuthSession`
+//! Implemented: `TPM2_Startup`, `Shutdown`, `GetCapability` (TPM properties), `PCR_Read`, `PCR_Extend`, `PCR_Reset`, `StartAuthSession`
 //! (unbound, unsalted, SHA-256; HMAC, policy and trial), `PolicyAuthValue`, `PolicyGetDigest`, `FlushContext`,
 //! `CreatePrimary`, `Create`, `Load`, `ReadPublic`, `Sign` (ECC P-256, owner hierarchy), `GetRandom`, `Hash` (SHA-256 and
 //! SHA-384, with the hash-check ticket that `Sign` verifies) and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`,
