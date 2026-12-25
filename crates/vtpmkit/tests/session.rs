@@ -296,7 +296,7 @@ fn a_reserved_attribute_bit_is_refused_as_such() {
 }
 
 #[test]
-fn only_unbound_unsalted_sha256_hmac_sessions_start() {
+fn only_unbound_unsalted_sha256_sessions_start() {
     let mut device = started();
     let null = PermanentHandle::NULL.0;
     let owner = PermanentHandle::OWNER.0;
@@ -308,7 +308,8 @@ fn only_unbound_unsalted_sha256_hmac_sessions_start() {
         ([null, null], hmac_parameters(&[7; 33]), "TPM_RC_SIZE"),
         (
             [null, null],
-            start_parameters(&[7; 16], SessionType::POLICY.0, Alg::NULL, Alg::SHA256),
+            // No TPM_SE has this value.
+            start_parameters(&[7; 16], 0x02, Alg::NULL, Alg::SHA256),
             "TPM_RC_VALUE",
         ),
         (

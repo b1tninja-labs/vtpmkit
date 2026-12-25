@@ -11,10 +11,11 @@
 //! ```
 //!
 //! Implemented: `TPM2_Startup`, `GetCapability` (TPM properties), `PCR_Read`, `PCR_Extend`, `StartAuthSession`
-//! (unbound, unsalted, SHA-256 HMAC), `FlushContext`, `CreatePrimary`, `Create`, `Load`, `Sign` (ECC P-256, owner
-//! hierarchy) and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write`, `Read` (ordinary indexes). Nothing is
-//! persisted. There are no policy sessions, parameter encryption, dictionary attack protection, attestation commands
-//! or endorsement hierarchy.
+//! (unbound, unsalted, SHA-256; HMAC, policy and trial), `PolicyAuthValue`, `PolicyGetDigest`, `FlushContext`,
+//! `CreatePrimary`, `Create`, `Load`, `Sign` (ECC P-256, owner hierarchy) and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write`, `Read` (ordinary indexes). Nothing is
+//! persisted. A policy session authorizes only `Sign` with a signing key that has an `authPolicy`,
+//! and the only assertion is `PolicyAuthValue`: there is no other policy command, no policy on storage keys, NV indexes, PCRs or the owner, no
+//! parameter encryption, dictionary attack protection, attestation commands or endorsement hierarchy.
 
 mod codes;
 mod crypto;

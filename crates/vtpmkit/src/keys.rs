@@ -4,8 +4,9 @@
 //! Name), 27.8 (creation data); Part 2 `TPMT_PUBLIC`, `TPMA_OBJECT`, `TPMS_CREATION_DATA`, `TPMT_TK_CREATION`.
 //!
 //! Only two shapes of key are taken: a storage parent (restricted, decrypt, AES-128-CFB) and an unrestricted signing key
-//! (ECDSA with SHA-256). Both are `fixedTPM`, `fixedParent`, `sensitiveDataOrigin`, `userWithAuth` and `noDA`: there is
-//! no dictionary attack protection, so a key that asks for it is refused rather than left unprotected.
+//! (ECDSA with SHA-256). Both are `fixedTPM`, `fixedParent`, `sensitiveDataOrigin` and `noDA`: there is
+//! no dictionary attack protection, so a key that asks for it is refused rather than left unprotected. A storage parent
+//! has `userWithAuth` and no `authPolicy`; a signing key may clear the one and name the other (Part 1 19.7).
 //!
 //! The seed and proof of the owner hierarchy are random, held in memory, and lost with the device. A primary key is
 //! derived from the seed and the whole template by a derivation of this device's own; no other TPM derives the same key.
@@ -67,6 +68,9 @@ struct Object {
     name: Vec<u8>,
     qualified_name: Vec<u8>,
     auth: Vec<u8>,
+    /// Empty, or the digest that a policy session has to hold.
+    policy: Vec<u8>,
+    user_with_auth: bool,
     kind: Kind,
 }
 
@@ -84,16 +88,21 @@ enum Kind {
 struct Public<'a> {
     storage: bool,
     schemed: bool,
+    policy: &'a [u8],
+    user_with_auth: bool,
     /// Every octet before `unique`.
     head: &'a [u8],
     x: &'a [u8],
     y: &'a [u8],
 }
 
-/// The authorized handle's entity: its Name and `authValue`.
+/// The authorized handle's entity, as far as its authorization goes.
 pub(crate) struct Entity {
     pub(crate) name: Vec<u8>,
     pub(crate) auth: Vec<u8>,
+    /// Nothing for an entity that a policy session cannot authorize here.
+    pub(crate) policy: Option<Vec<u8>>,
+    pub(crate) user_with_auth: bool,
 }
 
 /// What a command returns besides its authorization.
@@ -120,14 +129,20 @@ fn public(octets: &[u8], n: u32) -> Result<Public<'_>, u32> {
         return Err(bad(RC_HASH));
     }
     let attributes = u32::from_be_bytes(take(&mut from).ok_or(short)?);
+    let user_with_auth = attributes & USER_WITH_AUTH != 0;
     let storage = match attributes {
         STORAGE => true,
-        SIGNING => false,
+        _ if attributes | USER_WITH_AUTH == SIGNING => false,
         _ => return Err(bad(RC_ATTRIBUTES)),
     };
-    // No authorization policy: there are no policy sessions.
-    if !buffer(&mut from).ok_or(short)?.is_empty() {
+    let policy = buffer(&mut from).ok_or(short)?;
+    // A storage parent's commands are not authorized by policy here.
+    if storage && !policy.is_empty() {
         return Err(bad(RC_VALUE));
+    }
+    // A policy is a digest of the Name's hash.
+    if !policy.is_empty() && policy.len() != DIGEST {
+        return Err(bad(RC_SIZE));
     }
     let symmetric = word(&mut from)?;
     if storage {
@@ -162,6 +177,8 @@ fn public(octets: &[u8], n: u32) -> Result<Public<'_>, u32> {
     Ok(Public {
         storage,
         schemed,
+        policy,
+        user_with_auth,
         head,
         x,
         y,
@@ -367,6 +384,8 @@ impl Keys {
                 Ok(Entity {
                     name: handle.to_be_bytes().to_vec(),
                     auth: Vec::new(),
+                    policy: None,
+                    user_with_auth: true,
                 })
             } else {
                 Err(in_handle(RC_VALUE, 1))
@@ -383,6 +402,8 @@ impl Keys {
         Ok(Entity {
             name: object.name.clone(),
             auth: object.auth.clone(),
+            policy: Some(object.policy.clone()),
+            user_with_auth: object.user_with_auth,
         })
     }
 
@@ -442,6 +463,8 @@ impl Keys {
             qualified_name: name_of(&[&hierarchy, &name]),
             name,
             auth: wanted.auth.to_vec(),
+            policy: wanted.public.policy.to_vec(),
+            user_with_auth: wanted.public.user_with_auth,
             kind,
         })?;
         Ok(Output {
@@ -526,6 +549,8 @@ impl Keys {
             name,
             qualified_name,
             auth,
+            policy: area.policy.to_vec(),
+            user_with_auth: area.user_with_auth,
             kind,
         })?;
         Ok(Output {

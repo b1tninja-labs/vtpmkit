@@ -141,6 +141,9 @@ impl Nv {
         Ok(Entity {
             name: [name, index.name()].concat(),
             auth,
+            // No index has a policy; its authorization attributes are judged above.
+            policy: None,
+            user_with_auth: true,
         })
     }
 

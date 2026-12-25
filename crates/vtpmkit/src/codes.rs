@@ -20,6 +20,8 @@ pub(crate) const CC_STARTUP: u32 = 0x0000_0144;
 pub(crate) const CC_GET_CAPABILITY: u32 = 0x0000_017A;
 pub(crate) const CC_PCR_READ: u32 = 0x0000_017E;
 pub(crate) const CC_PCR_EXTEND: u32 = 0x0000_0182;
+pub(crate) const CC_POLICY_AUTH_VALUE: u32 = 0x0000_016B;
+pub(crate) const CC_POLICY_GET_DIGEST: u32 = 0x0000_0189;
 
 pub(crate) const RC_SUCCESS: u32 = 0x000;
 pub(crate) const RC_BAD_TAG: u32 = 0x01E;
@@ -44,6 +46,7 @@ pub(crate) const RC_LOCALITY: u32 = 0x907;
 pub(crate) const RC_REFERENCE_S0: u32 = 0x918;
 // Format one: `RC_FMT1 + n`, which takes the modifiers below.
 pub(crate) const RC_ATTRIBUTES: u32 = 0x082;
+pub(crate) const RC_POLICY_FAIL: u32 = 0x09D;
 pub(crate) const RC_RESERVED_BITS: u32 = 0xA1;
 pub(crate) const RC_HASH: u32 = 0x083;
 pub(crate) const RC_VALUE: u32 = 0x084;
@@ -88,6 +91,11 @@ pub(crate) const TRANSIENT_FIRST: u32 = 0x8000_0000;
 pub(crate) const SE_HMAC: u8 = 0x00;
 /// `HMAC_SESSION_FIRST`: the handle of the first HMAC session.
 pub(crate) const HMAC_SESSION_FIRST: u32 = 0x0200_0000;
+pub(crate) const SE_POLICY: u8 = 0x01;
+pub(crate) const SE_TRIAL: u8 = 0x03;
+/// `POLICY_SESSION_FIRST`: the handle of the first policy or trial session.
+pub(crate) const POLICY_SESSION_FIRST: u32 = 0x0300_0000;
+pub(crate) const HT_POLICY_SESSION: u8 = 0x03;
 pub(crate) const RH_NULL: u32 = 0x4000_0007;
 pub(crate) const RS_PW: u32 = 0x4000_0009;
 /// `TPM_HT_HMAC_SESSION` and `TPM_HT_POLICY_SESSION` (Table 27), the top octet of a session handle.
