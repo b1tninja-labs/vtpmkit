@@ -22,6 +22,7 @@ pub(crate) const CC_PCR_READ: u32 = 0x0000_017E;
 pub(crate) const CC_PCR_EXTEND: u32 = 0x0000_0182;
 pub(crate) const CC_READ_PUBLIC: u32 = 0x0000_0173;
 pub(crate) const CC_GET_RANDOM: u32 = 0x0000_017B;
+pub(crate) const CC_HASH: u32 = 0x0000_017D;
 
 pub(crate) const RC_SUCCESS: u32 = 0x000;
 pub(crate) const RC_BAD_TAG: u32 = 0x01E;
@@ -82,6 +83,9 @@ pub(crate) const ST_CREATION: u16 = 0x8021;
 pub(crate) const ST_HASHCHECK: u16 = 0x8024;
 pub(crate) const RH_PLATFORM: u32 = 0x4000_000C;
 pub(crate) const RH_OWNER: u32 = 0x4000_0001;
+pub(crate) const RH_ENDORSEMENT: u32 = 0x4000_000B;
+/// The first octets of every structure the TPM makes itself (`TPM_GENERATED`).
+pub(crate) const TPM_GENERATED_VALUE: u32 = 0xFF54_4347;
 pub(crate) const HT_NV_INDEX: u8 = 0x01;
 pub(crate) const HT_PERSISTENT: u8 = 0x81;
 pub(crate) const HT_TRANSIENT: u8 = 0x80;

@@ -12,13 +12,15 @@
 //!
 //! Implemented: `TPM2_Startup`, `GetCapability` (TPM properties), `PCR_Read`, `PCR_Extend`, `StartAuthSession`
 //! (unbound, unsalted, SHA-256 HMAC), `FlushContext`, `CreatePrimary`, `Create`, `Load`, `ReadPublic`, `Sign` (ECC P-256,
-//! owner hierarchy), `GetRandom` and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write`, `Read` (ordinary indexes). Nothing is
-//! persisted. There are no policy sessions, parameter encryption, dictionary attack protection, attestation commands
-//! or endorsement hierarchy.
+//! owner hierarchy), `GetRandom`, `Hash` (SHA-256 and SHA-384, with the hash-check ticket that `Sign` verifies) and
+//! `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write`, `Read` (ordinary indexes). Nothing is persisted. There are
+//! no policy sessions, parameter encryption, dictionary attack protection, attestation commands or endorsement key; the
+//! platform and endorsement hierarchies have only a proof for hash-check tickets.
 
 mod codes;
 mod crypto;
 mod device;
+mod hash;
 mod keys;
 mod nv;
 mod pcr;
