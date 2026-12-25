@@ -79,15 +79,14 @@ impl Nv {
         self.indexes.iter().find(|i| i.handle == handle)
     }
 
-    /// The entity of a command on an index: both Names, and the `authValue` of `auth_handle`. Whether that handle may
-    /// authorize the access at all is checked here, before the authorization itself (Part 1 37).
-    pub(crate) fn entity(
+    /// Part 3 5.4: each handle has to be of a kind the command takes and name something. This is answered before
+    /// anything about sessions.
+    pub(crate) fn check_handles(
         &self,
         auth_handle: u32,
         handle: u32,
         access: Access,
-    ) -> Result<Entity, u32> {
-        // Part 3 5.4: each handle first has to be of a kind the command takes.
+    ) -> Result<(), u32> {
         let is_index = |h: u32| h.to_be_bytes()[0] == HT_NV_INDEX;
         let hierarchy = auth_handle == RH_OWNER || auth_handle == RH_PLATFORM;
         if !hierarchy && (matches!(access, Access::Undefine) || !is_index(auth_handle)) {
@@ -99,6 +98,18 @@ impl Nv {
         if !is_index(handle) {
             return Err(in_handle(RC_VALUE, 2));
         }
+        self.index(handle).ok_or(in_handle(RC_HANDLE, 2))?;
+        Ok(())
+    }
+
+    /// The entity of a command on an index: both Names, and the `authValue` of `auth_handle`. Whether that handle may
+    /// authorize the access at all is checked here, before the authorization itself (Part 1 37).
+    pub(crate) fn entity(
+        &self,
+        auth_handle: u32,
+        handle: u32,
+        access: Access,
+    ) -> Result<Entity, u32> {
         let index = self.index(handle).ok_or(in_handle(RC_HANDLE, 2))?;
         let (by_owner, by_index) = match access {
             // The owner removes what the owner defined, whatever the index allows of its data.

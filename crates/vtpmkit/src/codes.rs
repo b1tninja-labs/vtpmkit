@@ -81,6 +81,7 @@ pub(crate) const ST_HASHCHECK: u16 = 0x8024;
 pub(crate) const RH_PLATFORM: u32 = 0x4000_000C;
 pub(crate) const RH_OWNER: u32 = 0x4000_0001;
 pub(crate) const HT_NV_INDEX: u8 = 0x01;
+pub(crate) const HT_PERSISTENT: u8 = 0x81;
 pub(crate) const HT_TRANSIENT: u8 = 0x80;
 /// `TRANSIENT_FIRST`: the handle of the first loaded object.
 pub(crate) const TRANSIENT_FIRST: u32 = 0x8000_0000;

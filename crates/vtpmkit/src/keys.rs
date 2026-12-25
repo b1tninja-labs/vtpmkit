@@ -15,11 +15,11 @@ use p256::ecdsa::signature::hazmat::PrehashSigner;
 use p256::ecdsa::{Signature, SigningKey};
 
 use crate::codes::{
-    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_NULL, ALG_SHA256, ECC_NIST_P256, HT_TRANSIENT,
-    RC_ATTRIBUTES, RC_BINDING, RC_CURVE, RC_FAILURE, RC_HANDLE, RC_HASH, RC_INSUFFICIENT,
-    RC_INTEGRITY, RC_KDF, RC_KEY, RC_OBJECT_MEMORY, RC_REFERENCE_H0, RC_SCHEME, RC_SIZE,
-    RC_SYMMETRIC, RC_TICKET, RC_TYPE, RC_VALUE, RH_NULL, RH_OWNER, ST_CREATION, ST_HASHCHECK,
-    TRANSIENT_FIRST, in_handle, in_parameter,
+    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_NULL, ALG_SHA256, ECC_NIST_P256, HT_PERSISTENT,
+    HT_TRANSIENT, RC_ATTRIBUTES, RC_BINDING, RC_CURVE, RC_FAILURE, RC_HANDLE, RC_HASH,
+    RC_INSUFFICIENT, RC_INTEGRITY, RC_KDF, RC_KEY, RC_OBJECT_MEMORY, RC_REFERENCE_H0, RC_SCHEME,
+    RC_SIZE, RC_SYMMETRIC, RC_TICKET, RC_TYPE, RC_VALUE, RH_NULL, RH_OWNER, ST_CREATION,
+    ST_HASHCHECK, TRANSIENT_FIRST, in_handle, in_parameter,
 };
 use crate::crypto::{DIGEST, cfb, hash, hmac, kdfa, mac, random};
 use crate::wire::{buffer, end, push_buffer, take};
@@ -371,6 +371,10 @@ impl Keys {
             } else {
                 Err(in_handle(RC_VALUE, 1))
             };
+        }
+        // A persistent handle names an object too, but there are none (Part 3 5.4).
+        if handle.to_be_bytes()[0] == HT_PERSISTENT {
+            return Err(in_handle(RC_HANDLE, 1));
         }
         if handle.to_be_bytes()[0] != HT_TRANSIENT {
             return Err(in_handle(RC_VALUE, 1));

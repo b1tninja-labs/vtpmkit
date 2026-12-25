@@ -585,3 +585,12 @@ fn the_length_of_a_password_does_not_show_in_the_private_area() {
         .collect();
     assert_eq!(lengths, [lengths[0]; 3]);
 }
+
+#[test]
+fn a_persistent_handle_names_nothing_here() {
+    let mut device = started();
+    let parameters = sign_parameters(&[5; 32]);
+    let code = CommandCode::SIGN;
+    let refused = with_password(&mut device, code, 0x8100_0000, &[], &parameters, 0).unwrap_err();
+    assert_eq!(refused.0, 0x18B);
+}

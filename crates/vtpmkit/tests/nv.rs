@@ -487,3 +487,14 @@ fn a_handle_of_the_wrong_kind_is_a_value_error() {
     assert_eq!(name(refused.unwrap_err()), "TPM_RC_HANDLE");
     assert_eq!(read_public(&mut device, OWNER).unwrap_err().0, 0x184);
 }
+
+#[test]
+fn a_missing_session_is_said_before_the_index_is_judged() {
+    let mut device = started();
+    define(&mut device, INDEX, BY_INDEX, 8, b"pin").unwrap();
+    let code = CommandCode::NV_READ;
+    let tag = SessionsTag::NoSessions;
+    let refused =
+        exchange(&mut device, tag, code, &[INDEX, INDEX], &[], &[0, 1, 0, 0]).unwrap_err();
+    assert_eq!(name(refused), "TPM_RC_AUTH_MISSING");
+}

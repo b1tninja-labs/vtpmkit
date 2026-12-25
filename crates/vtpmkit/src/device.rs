@@ -165,6 +165,11 @@ impl Device {
                 index = take(&mut rest)
                     .map(u32::from_be_bytes)
                     .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
+                self.nv.check_handles(handle, index, access)?;
+                // A missing session is said before what the index would allow one (Part 3 5.5, then 5.6).
+                if tag != ST_SESSIONS {
+                    return Err(RC_AUTH_MISSING);
+                }
                 self.nv.entity(handle, index, access)?
             }
             // The Name of a PCR is its handle, and its authValue is empty (PTP 1.05 4.6).

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "A software TPM 2.0 device that answers tpmkit's command stream, for virtual-TPM work with Hyper-V guests and passkey and key-attestation tests"
+description = "A software TPM 2.0 device in memory: command bytes in, response bytes out, for tests that need no hardware"
 readme = "../../README.md"
 repository = "https://github.com/b1tninja-labs/vtpmkit"
 # The tests need a checkout of tpmkit, which is not on crates.io.

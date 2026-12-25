@@ -1,4 +1,20 @@
-//! A software TPM 2.0 device that answers tpmkit's command stream, for virtual-TPM work with Hyper-V guests and passkey and key-attestation tests
+//! A software TPM 2.0 device that lives in memory: command bytes in, response bytes out.
+//!
+//! It is for tests and lab work that need no hardware. It is not a hardware TPM, claims no conformance, and protects
+//! nothing.
+//!
+//! ```
+//! let mut device = vtpmkit::Device::new();
+//! // TPM2_Startup(TPM_SU_CLEAR): tag, size, command code, startup type.
+//! let response = device.execute(&[0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x44, 0, 0]);
+//! assert_eq!(response, [0x80, 0x01, 0, 0, 0, 10, 0, 0, 0, 0]);
+//! ```
+//!
+//! Implemented: `TPM2_Startup`, `GetCapability` (TPM properties), `PCR_Read`, `PCR_Extend`, `StartAuthSession`
+//! (unbound, unsalted, SHA-256 HMAC), `FlushContext`, `CreatePrimary`, `Create`, `Load`, `Sign` (ECC P-256, owner
+//! hierarchy) and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write`, `Read` (ordinary indexes). Nothing is
+//! persisted. There are no policy sessions, parameter encryption, dictionary attack protection, attestation commands
+//! or endorsement hierarchy.
 
 mod codes;
 mod crypto;

@@ -1,21 +1,35 @@
 # vtpmkit
 
-A software TPM 2.0 device that answers tpmkit's command stream, for virtual-TPM work with Hyper-V guests and passkey and key-attestation tests
+A software TPM 2.0 device that lives in memory: command bytes in, response bytes out. It is for tests and lab work that
+need no hardware. It is not a hardware TPM, claims no conformance, and protects nothing.
 
-Status: `Device::execute` takes a command buffer and returns a response buffer, and implements `TPM2_Startup`, the
-properties query of `TPM2_GetCapability`, and `TPM2_PCR_Read` and `TPM2_PCR_Extend` on SHA-256 and SHA-384 banks, starts and flushes unbound HMAC sessions, and creates, loads and signs with ECC P-256 keys under the owner hierarchy, and defines, writes and reads NV indexes held in memory. Nothing else is
-implemented, and it is not on crates.io.
+It implements fifteen commands: `TPM2_Startup`; the properties query of `TPM2_GetCapability`; `TPM2_PCR_Read` and
+`TPM2_PCR_Extend` on SHA-256 and SHA-384 banks; unbound HMAC sessions (`TPM2_StartAuthSession`, `TPM2_FlushContext`);
+`TPM2_CreatePrimary`, `Create`, `Load` and `Sign` with ECC P-256 keys under the owner hierarchy; and
+`TPM2_NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write` and `Read`. Everything is lost when the device is dropped.
+There is no attestation command, endorsement key or guest transport.
 
 ## Use
 
-    cargo add vtpmkit    # after the first publish; the name is not yet reserved
-    cargo run
+    cargo add vtpmkit
+
+```rust
+let mut device = vtpmkit::Device::new();
+// TPM2_Startup(TPM_SU_CLEAR): tag, size, command code, startup type.
+let response = device.execute(&[0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x44, 0, 0]);
+assert_eq!(response, [0x80, 0x01, 0, 0, 0, 10, 0, 0, 0, 0]);
+```
 
 ## Develop
+
+The tests drive the device with `tpmkit`, taken from a checkout beside this one:
+
+    git clone https://github.com/b1tninja-labs/tpmkit ../tpmkit
 
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
     cargo test
     cargo doc --no-deps
 
-Minimum supported Rust version: 1.85 (see `docs/msrv.md`). Contributing: `CONTRIBUTING.md`.
+Minimum supported Rust version: 1.85 (see [docs/msrv.md](https://github.com/b1tninja-labs/vtpmkit/blob/main/docs/msrv.md)). Contributing:
+[CONTRIBUTING.md](https://github.com/b1tninja-labs/vtpmkit/blob/main/CONTRIBUTING.md).
