@@ -21,6 +21,9 @@ pub(crate) const CC_GET_CAPABILITY: u32 = 0x0000_017A;
 pub(crate) const CC_PCR_READ: u32 = 0x0000_017E;
 pub(crate) const CC_PCR_EXTEND: u32 = 0x0000_0182;
 
+pub(crate) const CC_PCR_RESET: u32 = 0x0000_013D;
+pub(crate) const CC_SHUTDOWN: u32 = 0x0000_0145;
+
 pub(crate) const RC_SUCCESS: u32 = 0x000;
 pub(crate) const RC_BAD_TAG: u32 = 0x01E;
 // Format zero: `RC_VER1 + n`, and `RC_WARN + n` for the warnings.
@@ -67,6 +70,7 @@ const RC_S: u32 = 0x800;
 const RC_1: u32 = 0x100;
 
 pub(crate) const SU_CLEAR: u16 = 0x0000;
+pub(crate) const SU_STATE: u16 = 0x0001;
 pub(crate) const CAP_TPM_PROPERTIES: u32 = 0x0000_0006;
 pub(crate) const ALG_SHA256: u16 = 0x000B;
 pub(crate) const ALG_SHA384: u16 = 0x000C;

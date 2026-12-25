@@ -10,9 +10,9 @@
 //! assert_eq!(response, [0x80, 0x01, 0, 0, 0, 10, 0, 0, 0, 0]);
 //! ```
 //!
-//! Implemented: `TPM2_Startup`, `GetCapability` (TPM properties), `PCR_Read`, `PCR_Extend`, `StartAuthSession`
-//! (unbound, unsalted, SHA-256 HMAC), `FlushContext`, `CreatePrimary`, `Create`, `Load`, `Sign` (ECC P-256, owner
-//! hierarchy) and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write`, `Read` (ordinary indexes). Nothing is
+//! Implemented: `TPM2_Startup`, `Shutdown`, `GetCapability` (TPM properties), `PCR_Read`, `PCR_Extend`, `PCR_Reset`,
+//! `StartAuthSession` (unbound, unsalted, SHA-256 HMAC), `FlushContext`, `CreatePrimary`, `Create`, `Load`, `Sign` (ECC
+//! P-256, owner hierarchy) and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write`, `Read` (ordinary indexes). Nothing is
 //! persisted. There are no policy sessions, parameter encryption, dictionary attack protection, attestation commands
 //! or endorsement hierarchy.
 

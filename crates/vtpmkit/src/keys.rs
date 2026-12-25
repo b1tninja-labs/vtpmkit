@@ -570,6 +570,11 @@ impl Keys {
         })
     }
 
+    /// Unloads every object, as any `TPM2_Startup` does. The hierarchy's seed and proof stay.
+    pub(crate) fn flush_all(&mut self) {
+        self.slots = Default::default();
+    }
+
     /// `TPM2_FlushContext` of a loaded object.
     pub(crate) fn flush(&mut self, handle: u32) -> Result<(), u32> {
         let slot = handle

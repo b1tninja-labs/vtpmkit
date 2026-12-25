@@ -6,7 +6,8 @@
 //! - Part 3 5.3 (nothing but `TPM2_Startup` before startup), 5.5 (sessions tag), 5.8 (unmarshaling errors).
 //! - Part 3 6.1: a failed command is answered with the no-sessions tag; an unrecognised command tag is answered with
 //!   `TPM_ST_RSP_COMMAND` and `TPM_RC_BAD_TAG`. Part 2 6.6.1 words the second case differently; this follows Part 3.
-//! - Part 3 9.3 (`TPM2_Startup`), 30.2 (`TPM2_GetCapability`) 22 (PCRs, in `pcr.rs`), and sessions, in `session.rs`.
+//! - Part 3 9.3 (`TPM2_Startup`), 9.4 (`TPM2_Shutdown`), 22 (PCRs, in `pcr.rs`), 30.2
+//!   (`TPM2_GetCapability`), and sessions, in `session.rs`.
 //! - Part 2 Tables 23, 101, 113 and 119 for layouts; values are in `codes.rs`.
 //!
 //! Gaps against those clauses, all deliberate for now:
@@ -15,8 +16,8 @@
 //!   refused with `TPM_RC_AUTH_CONTEXT`,
 //!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
 //!   SHA-256 only; there are no policy sessions and no parameter encryption (see `session.rs`).
-//! - PCR banks cannot be reallocated, and `TPM2_PCR_Reset` and `TPM2_PCR_Event` are not implemented.
-//! - `TPM2_Shutdown` is not implemented, so `Startup(STATE)` never has a saved state and is always refused.
+//! - PCR banks cannot be reallocated, and `TPM2_PCR_Event` is not implemented.
+//! - What `TPM2_Shutdown` saves is held in the `Device` and is lost with it; [`Device::tpm_init`] is the only power cycle.
 //! - `TPM2_GetCapability` answers `TPM_CAP_TPM_PROPERTIES` only, with a few properties; other categories are refused
 //!   with `TPM_RC_VALUE`.
 //! - No Failure mode, localities or self test.
@@ -24,10 +25,11 @@
 use crate::codes::{
     CAP_TPM_PROPERTIES, CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_LOAD,
     CC_NV_DEFINE_SPACE, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE,
-    CC_PCR_EXTEND, CC_PCR_READ, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, HT_SESSIONS,
-    HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE,
-    RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND,
-    ST_SESSIONS, SU_CLEAR, in_handle, in_parameter,
+    CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION,
+    CC_STARTUP, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG,
+    RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE,
+    RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle,
+    in_parameter,
 };
 use crate::keys::{Entity, Keys, Output};
 use crate::nv::{Access, Nv};
@@ -59,6 +61,8 @@ const PROPERTIES: [(u32, u32); 10] = [
 /// A software TPM. It is not hardware and must never be presented as hardware.
 ///
 /// A new device is as after `_TPM_Init`: it takes nothing but `TPM2_Startup`. All state is in memory.
+///
+/// [`Device::tpm_init`] stands in for a power cycle.
 #[derive(Debug, Default)]
 pub struct Device {
     started: bool,
@@ -66,6 +70,8 @@ pub struct Device {
     sessions: Sessions,
     keys: Keys,
     nv: Nv,
+    /// The PCRs as `TPM2_Shutdown(STATE)` saved them, until a change or a `TPM2_Startup` voids that.
+    saved: Option<Pcrs>,
 }
 
 impl Device {
@@ -73,6 +79,17 @@ impl Device {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// `_TPM_Init`, which a power cycle signals: the device again takes nothing but `TPM2_Startup`.
+    ///
+    /// Part 1 12.2.2 allows a software TPM to do this with a procedure call. What survives is decided by the
+    /// `TPM2_Startup` that follows, from any `TPM2_Shutdown` before this call: after `Shutdown(STATE)`,
+    /// `Startup(STATE)` restores PCR 0 to 15 and the update counter (TPM Resume) and `Startup(CLEAR)` restores only
+    /// the counter (TPM Restart); otherwise only `Startup(CLEAR)` is accepted (TPM Reset). Loaded objects and sessions
+    /// never survive. NV indexes and the owner hierarchy's seed and proof always do. Nothing is written to disk.
+    pub fn tpm_init(&mut self) {
+        self.started = false;
     }
 
     /// Takes one whole command buffer and returns one whole response buffer.
@@ -84,7 +101,16 @@ impl Device {
         else {
             return response(ST_RSP_COMMAND, RC_BAD_TAG, &[]);
         };
-        match self.dispatch(tag, command) {
+        let answer = self.dispatch(tag, command);
+        // A command that changes what Shutdown(STATE) saved nullifies it (Part 3 9.4).
+        if self
+            .saved
+            .as_ref()
+            .is_some_and(|saved| !self.pcrs.unchanged_since(saved))
+        {
+            self.saved = None;
+        }
+        match answer {
             Ok(Reply::Plain(parameters)) => response(ST_NO_SESSIONS, RC_SUCCESS, &parameters),
             Ok(Reply::Authorized(parameters)) => response(ST_SESSIONS, RC_SUCCESS, &parameters),
             Err(code) => response(ST_NO_SESSIONS, code, &[]),
@@ -105,6 +131,8 @@ impl Device {
             | CC_GET_CAPABILITY
             | CC_PCR_READ
             | CC_PCR_EXTEND
+            | CC_PCR_RESET
+            | CC_SHUTDOWN
             | CC_START_AUTH_SESSION
             | CC_FLUSH_CONTEXT
             | CC_CREATE_PRIMARY
@@ -126,6 +154,7 @@ impl Device {
         if !matches!(
             code,
             CC_STARTUP
+                | CC_SHUTDOWN
                 | CC_GET_CAPABILITY
                 | CC_PCR_READ
                 | CC_START_AUTH_SESSION
@@ -139,6 +168,7 @@ impl Device {
         }
         match code {
             CC_STARTUP => self.startup(rest),
+            CC_SHUTDOWN => self.shutdown(rest),
             CC_PCR_READ => self.pcrs.read(rest),
             CC_START_AUTH_SESSION => self.sessions.start(rest),
             CC_FLUSH_CONTEXT => self.flush(rest),
@@ -177,7 +207,12 @@ impl Device {
                 name: handle.to_be_bytes().to_vec(),
                 auth: Vec::new(),
             },
-            (CC_PCR_EXTEND, _) => return Err(in_handle(RC_VALUE, 1)),
+            // TPM2_PCR_Reset takes no null handle.
+            (CC_PCR_RESET, _) if handle < pcr::COUNT => Entity {
+                name: handle.to_be_bytes().to_vec(),
+                auth: Vec::new(),
+            },
+            (CC_PCR_EXTEND | CC_PCR_RESET, _) => return Err(in_handle(RC_VALUE, 1)),
             _ => self.keys.entity(
                 handle,
                 matches!(code, CC_CREATE_PRIMARY | CC_NV_DEFINE_SPACE),
@@ -210,6 +245,10 @@ impl Device {
                 handle: None,
                 parameters: self.nv.read(index, rest)?,
             },
+            CC_PCR_RESET => {
+                self.pcrs.reset(handle, rest)?;
+                Output::default()
+            }
             _ => {
                 let pcr = (handle != RH_NULL).then_some(handle);
                 self.pcrs.extend(pcr, rest)?;
@@ -251,12 +290,34 @@ impl Device {
             .map(u16::from_be_bytes)
             .ok_or(in_parameter(RC_INSUFFICIENT, 1))?;
         end(parameters)?;
-        // Anything but CLEAR: an unknown type, or STATE with nothing saved.
-        if kind != SU_CLEAR {
-            return Err(in_parameter(RC_VALUE, 1));
-        }
+        // An unknown type, or STATE with nothing saved.
+        let resume = match kind {
+            SU_CLEAR => false,
+            SU_STATE if self.saved.is_some() => true,
+            _ => return Err(in_parameter(RC_VALUE, 1)),
+        };
+        // TPM Reset with nothing saved, else Restart or Resume (Part 3 9.3). The saved state is used up.
+        self.pcrs = self
+            .saved
+            .take()
+            .map_or_else(Pcrs::default, |saved| saved.started_from(resume));
+        self.sessions = Sessions::default();
+        self.keys.flush_all();
         self.started = true;
-        self.pcrs = Pcrs::default();
+        Ok(Vec::new())
+    }
+
+    /// `TPM2_Shutdown`: `STATE` keeps a copy of the PCRs, `CLEAR` drops any there is.
+    fn shutdown(&mut self, mut parameters: &[u8]) -> Result<Vec<u8>, u32> {
+        let kind = take(&mut parameters)
+            .map(u16::from_be_bytes)
+            .ok_or(in_parameter(RC_INSUFFICIENT, 1))?;
+        end(parameters)?;
+        self.saved = match kind {
+            SU_CLEAR => None,
+            SU_STATE => Some(self.pcrs.clone()),
+            _ => return Err(in_parameter(RC_VALUE, 1)),
+        };
         Ok(Vec::new())
     }
 }
