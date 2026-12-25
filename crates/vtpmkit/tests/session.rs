@@ -331,3 +331,22 @@ fn only_unbound_unsalted_sha256_sessions_start() {
     // None of those took a slot.
     assert_eq!(start(&mut device).unwrap().handle, FIRST);
 }
+
+#[test]
+fn a_nonce_caller_may_not_be_longer_than_nonce_tpm() {
+    let mut device = started();
+    let null = PermanentHandle::NULL.0;
+    let code = CommandCode::START_AUTH_SESSION;
+    let parameters = hmac_parameters(&[7; 16]);
+    let (handles, reply) = plain(&mut device, code, &[null, null], &parameters, 1).unwrap();
+    let mut session = Session {
+        handle: handles[0],
+        nonce_tpm: reply[2..].to_vec(),
+    };
+    assert_eq!(session.nonce_tpm.len(), 16);
+    let parameters = digests(0x11);
+    let hmac = command_hmac(&session, 0, &[9; 17], 1, &parameters);
+    let refused = extend(&mut device, &mut session, &[9; 17], 1, &hmac, &parameters);
+    assert_eq!(name(refused), "TPM_RC_NONCE");
+    good(&mut device, &mut session, 1).unwrap();
+}

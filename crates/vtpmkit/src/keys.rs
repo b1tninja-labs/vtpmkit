@@ -674,3 +674,15 @@ impl Keys {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// No command shows the key that encrypts a private area, so its dependence on the Name is checked here.
+    #[test]
+    fn the_key_that_protects_a_child_depends_on_its_name() {
+        let seed = [1; super::DIGEST];
+        let (first, _) = super::protection(&seed, b"one name").unwrap();
+        let (second, _) = super::protection(&seed, b"another").unwrap();
+        assert_ne!(first, second);
+    }
+}

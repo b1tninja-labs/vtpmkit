@@ -260,3 +260,23 @@ fn hash_refuses_what_it_cannot_take() {
     let code = exchange(&mut Device::new(), CommandCode::HASH, &[], &good, 0).unwrap_err();
     assert_eq!(code.0, 0x100);
 }
+
+#[test]
+fn a_good_ticket_under_another_tag_or_with_no_proof_is_refused() {
+    let mut device = started();
+    let (key, _) = signing_key(&mut device);
+    let good = hashed(&mut device, b"message", SHA256_ID, OWNER);
+    let mut p = sized(&good.digest);
+    // TPM_ST_CREATION in place of TPM_ST_HASHCHECK.
+    p.extend(words(&[0x0010, 0x8021]));
+    p.extend_from_slice(&good.hierarchy.to_be_bytes());
+    p.extend(sized(&good.proof));
+    let code = exchange(&mut device, CommandCode::SIGN, &[key], &p, 0).unwrap_err();
+    assert_eq!(code.0, BAD_TICKET);
+    let empty = Hashed {
+        proof: Vec::new(),
+        ..good.clone()
+    };
+    assert_eq!(refused(&mut device, key, &empty), BAD_TICKET);
+    assert!(sign(&mut device, key, &good).is_ok());
+}

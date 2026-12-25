@@ -273,7 +273,12 @@ fn each_direction_needs_its_own_attribute() {
 }
 
 /// A write of `b"data"` at offset 0 by the index, in a fresh HMAC session, with the HMAC taken over these Names.
-fn session_write(device: &mut Device, key: &[u8], names: &[u8]) -> Result<(), ResponseCode> {
+fn session_write(
+    device: &mut Device,
+    who: u32,
+    key: &[u8],
+    names: &[u8],
+) -> Result<(), ResponseCode> {
     let null = PermanentHandle::NULL.0;
     let mut start = sized(&[7; 32]);
     start.extend_from_slice(&[0, 0, SessionType::HMAC.0, 0, 0x10, 0, 0x0B]);
@@ -303,7 +308,7 @@ fn session_write(device: &mut Device, key: &[u8], names: &[u8]) -> Result<(), Re
         device,
         tag,
         CommandCode::NV_WRITE,
-        &[INDEX, INDEX],
+        &[who, INDEX],
         &[auth],
         &parameters,
     );
@@ -330,13 +335,13 @@ fn an_hmac_covers_both_names_as_they_are_now() {
     let written = name_of(&public(INDEX, BY_INDEX | WRITTEN, 8));
     let both = |n: &[u8]| [n, n].concat();
 
-    let code = session_write(&mut device, b"pin", &unwritten).unwrap_err();
+    let code = session_write(&mut device, INDEX, b"pin", &unwritten).unwrap_err();
     assert_eq!(name(code), "TPM_RC_BAD_AUTH", "one Name only");
-    session_write(&mut device, b"pin", &both(&unwritten)).unwrap();
+    session_write(&mut device, INDEX, b"pin", &both(&unwritten)).unwrap();
     // The first write changed the Name.
-    let code = session_write(&mut device, b"pin", &both(&unwritten)).unwrap_err();
+    let code = session_write(&mut device, INDEX, b"pin", &both(&unwritten)).unwrap_err();
     assert_eq!(name(code), "TPM_RC_BAD_AUTH", "a stale Name");
-    session_write(&mut device, b"pin", &both(&written)).unwrap();
+    session_write(&mut device, INDEX, b"pin", &both(&written)).unwrap();
 }
 
 #[test]
@@ -497,4 +502,60 @@ fn a_missing_session_is_said_before_the_index_is_judged() {
     let refused =
         exchange(&mut device, tag, code, &[INDEX, INDEX], &[], &[0, 1, 0, 0]).unwrap_err();
     assert_eq!(name(refused), "TPM_RC_AUTH_MISSING");
+}
+
+#[test]
+fn an_index_cannot_authorize_another_index() {
+    let mut device = started();
+    define(&mut device, INDEX, BY_INDEX, 8, b"b-pin").unwrap();
+    define(&mut device, INDEX + 1, BY_INDEX, 8, b"a-pin").unwrap();
+    write(&mut device, INDEX, b"b-pin", b"secret", 0).unwrap();
+    for password in [&b"a-pin"[..], b"b-pin"] {
+        let code = write(&mut device, INDEX + 1, password, b"x", 0).unwrap_err();
+        assert_eq!(code, ResponseCode::NV_AUTHORIZATION);
+        let code = read(&mut device, INDEX + 1, password, 1, 0).unwrap_err();
+        assert_eq!(code, ResponseCode::NV_AUTHORIZATION);
+    }
+    assert_eq!(read(&mut device, INDEX, b"b-pin", 6, 0).unwrap(), b"secret");
+}
+
+#[test]
+fn the_platform_is_not_the_owner() {
+    let platform = 0x4000_000C;
+    let mut device = started();
+    define(&mut device, INDEX, BY_OWNER, 8, &[]).unwrap();
+    write(&mut device, OWNER, &[], b"x", 0).unwrap();
+    let code = read(&mut device, platform, &[], 1, 0).unwrap_err();
+    assert_eq!(code, ResponseCode::NV_AUTHORIZATION);
+    let code = write(&mut device, platform, &[], b"y", 0).unwrap_err();
+    assert_eq!(code, ResponseCode::NV_AUTHORIZATION);
+}
+
+#[test]
+fn an_owner_hmac_covers_the_owner_handle_and_the_index_name() {
+    let mut device = started();
+    define(&mut device, INDEX, BY_OWNER, 8, &[]).unwrap();
+    let index = name_of(&public(INDEX, BY_OWNER, 8));
+    let names = [&OWNER.to_be_bytes()[..], &index].concat();
+    session_write(&mut device, OWNER, &[], &names).unwrap();
+}
+
+#[test]
+fn an_index_that_its_password_can_use_at_all_needs_no_da() {
+    let mut device = started();
+    for attributes in [OWNERWRITE | AUTHREAD, AUTHWRITE | OWNERREAD] {
+        let code = define(&mut device, INDEX, attributes, 8, &[]).unwrap_err();
+        assert_eq!(name(code), "TPM_RC_ATTRIBUTES", "{attributes:#x}");
+    }
+}
+
+#[test]
+fn one_transfer_moves_at_most_1024_octets() {
+    let mut device = started();
+    let code = define(&mut device, INDEX, BY_OWNER | WRITEALL, 1025, &[]).unwrap_err();
+    assert_eq!(name(code), "TPM_RC_SIZE");
+    define(&mut device, INDEX, BY_OWNER, 2048, &[]).unwrap();
+    let code = write(&mut device, OWNER, &[], &[1; 1025], 0).unwrap_err();
+    assert_eq!(name(code), "TPM_RC_SIZE");
+    write(&mut device, OWNER, &[], &[1; 1024], 0).unwrap();
 }

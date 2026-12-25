@@ -667,3 +667,194 @@ fn only_a_loaded_object_has_a_public_area_to_read() {
         Err(ResponseCode::REFERENCE_H0)
     );
 }
+
+/// An ECC `TPMT_PUBLIC` with SHA-256 names; `parameters` runs from the symmetric algorithm to the KDF.
+fn shaped(attributes: u32, policy: &[u8], parameters: &[u16], x: &[u8], y: &[u8]) -> Vec<u8> {
+    let mut t = words(&[0x0023, 0x000B]);
+    t.extend_from_slice(&attributes.to_be_bytes());
+    t.extend(sized(policy));
+    t.extend(words(parameters));
+    t.extend(sized(x));
+    t.extend(sized(y));
+    t
+}
+
+/// AES-128-CFB, no scheme, P-256, no KDF.
+const PARENT: &[u16] = &[0x0006, 128, 0x0043, 0x0010, 0x0003, 0x0010];
+/// No symmetric, ECDSA with SHA-256.
+const SIGNER: &[u16] = &[0x0010, 0x0018, 0x000B, 0x0003, 0x0010];
+/// No symmetric, no scheme.
+const UNSCHEMED: &[u16] = &[0x0010, 0x0010, 0x0003, 0x0010];
+
+/// The name of what `TPM2_CreatePrimary` answers to these parameters.
+fn refusal(device: &mut Device, parameters: &[u8]) -> String {
+    let code = CommandCode::CREATE_PRIMARY;
+    name(with_password(device, code, OWNER, &[], parameters, 1).unwrap_err())
+}
+
+/// A primary from this template, with this password.
+fn primary_from(device: &mut Device, auth: &[u8], public: &[u8]) -> u32 {
+    let parameters = creation(auth, public, &[]);
+    let code = CommandCode::CREATE_PRIMARY;
+    with_password(device, code, OWNER, &[], &parameters, 1)
+        .unwrap()
+        .0[0]
+}
+
+#[test]
+fn each_private_area_has_its_own_iv() {
+    let mut device = started();
+    let (parent, _) = primary(&mut device, &[]);
+    // The outer HMAC is a TPM2B of 32, then the IV is a TPM2B of 16.
+    let iv = |c: Created| {
+        assert_eq!(c.private[34..36], [0, 16]);
+        c.private[36..52].to_vec()
+    };
+    let first = iv(create(&mut device, parent, &[]));
+    let second = iv(create(&mut device, parent, &[]));
+    assert_ne!(first, second);
+}
+
+#[test]
+fn a_template_of_another_shape_is_refused() {
+    let mut device = started();
+    let with = |parameters: &[u16], at: usize, value: u16| {
+        let mut p = parameters.to_vec();
+        p[at] = value;
+        p
+    };
+    let scheme = [0x0006, 128, 0x0043, 0x0018, 0x000B, 0x0003, 0x0010];
+    let symmetric = [0x0006, 128, 0x0043, 0x0018, 0x000B, 0x0003, 0x0010];
+    for (attributes, policy, parameters, expected) in [
+        (STORAGE, &[1; 32][..], PARENT.to_vec(), "TPM_RC_VALUE"),
+        (STORAGE, &[], with(PARENT, 1, 256), "TPM_RC_SYMMETRIC"),
+        // TPM_ALG_CTR.
+        (STORAGE, &[], with(PARENT, 2, 0x0040), "TPM_RC_SYMMETRIC"),
+        (SIGNING, &[], symmetric.to_vec(), "TPM_RC_SYMMETRIC"),
+        (STORAGE, &[], scheme.to_vec(), "TPM_RC_SCHEME"),
+        (SIGNING, &[], with(SIGNER, 2, 0x000C), "TPM_RC_HASH"),
+    ] {
+        let public = shaped(attributes, policy, &parameters, &[], &[]);
+        let refused = refusal(&mut device, &creation(&[], &public, &[]));
+        assert_eq!(refused, expected, "{attributes:#x} {parameters:x?}");
+    }
+}
+
+#[test]
+fn what_is_too_long_is_a_size_error() {
+    let mut device = started();
+    let good = shaped(SIGNING, &[], SIGNER, &[], &[]);
+    let long_x = shaped(SIGNING, &[], SIGNER, &[1; 33], &[]);
+    let long_y = shaped(SIGNING, &[], SIGNER, &[], &[1; 33]);
+    for parameters in [
+        creation(&[], &long_x, &[]),
+        creation(&[], &long_y, &[]),
+        creation(&[1; 33], &good, &[]),
+        creation(&[], &good, &[1; 51]),
+    ] {
+        assert_eq!(refusal(&mut device, &parameters), "TPM_RC_SIZE");
+    }
+    let longest = shaped(SIGNING, &[], SIGNER, &[1; 32], &[1; 32]);
+    let parameters = creation(&[1; 32], &longest, &[1; 50]);
+    let code = CommandCode::CREATE_PRIMARY;
+    with_password(&mut device, code, OWNER, &[], &parameters, 1).unwrap();
+}
+
+#[test]
+fn a_key_takes_no_data_and_no_creation_pcr() {
+    let mut device = started();
+    let public = sized(&template(SIGNING, &[]));
+    let outer =
+        |sensitive: &[u8], pcr: &[u8]| [&sized(sensitive)[..], &public, &sized(&[]), pcr].concat();
+    let empty = [sized(&[]), sized(&[])].concat();
+    let extra = [&empty[..], &[0]].concat();
+    let data = [sized(&[]), sized(b"data")].concat();
+    // One selection: SHA-256, three octets, none selected.
+    let selection = [0, 0, 0, 1, 0, 0x0B, 3, 0, 0, 0];
+    for (parameters, expected) in [
+        (outer(&extra, &[0; 4]), "TPM_RC_SIZE"),
+        (outer(&data, &[0; 4]), "TPM_RC_VALUE"),
+        (outer(&empty, &selection), "TPM_RC_VALUE"),
+    ] {
+        assert_eq!(refusal(&mut device, &parameters), expected);
+    }
+}
+
+#[test]
+fn octets_left_over_are_a_size_error() {
+    let mut device = started();
+    let (parent, _) = primary(&mut device, &[]);
+    let child = create(&mut device, parent, &[]);
+    let (signer, _) = load(&mut device, parent, &child.private, &child.public).unwrap();
+    flush(&mut device, signer).unwrap();
+    let trail = |octets: &[u8]| [octets, &[0]].concat();
+
+    let public = trail(&template(SIGNING, &[]));
+    let in_public = creation(&[], &public, &[]);
+    assert_eq!(refusal(&mut device, &in_public), "TPM_RC_SIZE");
+    let code = load(&mut device, parent, &child.private, &trail(&child.public)).unwrap_err();
+    assert_eq!(name(code), "TPM_RC_SIZE");
+
+    let good = creation(&[], &template(SIGNING, &[]), &[]);
+    assert_eq!(refusal(&mut device, &trail(&good)), "TPM_RC_SIZE");
+    let loading = [sized(&child.private), sized(&child.public)].concat();
+    let (signer, _) = load(&mut device, parent, &child.private, &child.public).unwrap();
+    for (code, handle, parameters) in [
+        (CommandCode::CREATE, parent, good),
+        (CommandCode::LOAD, parent, loading),
+        (CommandCode::SIGN, signer, sign_parameters(&[5; 32])),
+    ] {
+        let refused = with_password(&mut device, code, handle, &[], &trail(&parameters), 0);
+        assert_eq!(name(refused.unwrap_err()), "TPM_RC_SIZE", "{code:?}");
+    }
+}
+
+/// `TPM2_Sign` under `scheme`, with the null ticket under this tag.
+fn sign_as(
+    device: &mut Device,
+    key: u32,
+    digest: &[u8],
+    scheme: &[u16],
+    tag: u16,
+) -> Result<(), ResponseCode> {
+    let mut p = sized(digest);
+    p.extend(words(scheme));
+    p.extend(words(&[tag]));
+    p.extend_from_slice(&PermanentHandle::NULL.0.to_be_bytes());
+    p.extend(sized(&[]));
+    with_password(device, CommandCode::SIGN, key, &[], &p, 0).map(|_| ())
+}
+
+#[test]
+fn sign_takes_only_ecdsa_with_sha256() {
+    let mut device = started();
+    let schemed = primary_from(&mut device, &[], &shaped(SIGNING, &[], SIGNER, &[], &[]));
+    let unschemed = primary_from(&mut device, &[], &shaped(SIGNING, &[], UNSCHEMED, &[], &[]));
+    for key in [schemed, unschemed] {
+        let code = sign_as(&mut device, key, &[5; 32], &[0x0018, 0x000C], 0x8024).unwrap_err();
+        assert_eq!(name(code), "TPM_RC_SCHEME");
+        sign_as(&mut device, key, &[5; 32], &[0x0018, 0x000B], 0x8024).unwrap();
+    }
+    let code = sign_as(&mut device, unschemed, &[5; 32], &[0x0010], 0x8024).unwrap_err();
+    assert_eq!(name(code), "TPM_RC_SCHEME");
+}
+
+#[test]
+fn sign_takes_a_digest_of_32_octets_and_a_hash_check_ticket() {
+    let mut device = started();
+    let key = primary_from(&mut device, &[], &template(SIGNING, &[]));
+    let code = sign_as(&mut device, key, &[5; 33], &[0x0010], 0x8024).unwrap_err();
+    assert_eq!(name(code), "TPM_RC_SIZE");
+    // TPM_ST_CREATION.
+    let code = sign_as(&mut device, key, &[5; 32], &[0x0010], 0x8021).unwrap_err();
+    assert_eq!(name(code), "TPM_RC_TICKET");
+}
+
+#[test]
+fn trailing_zeros_of_a_primarys_password_are_dropped() {
+    let mut device = started();
+    let key = primary_from(&mut device, b"pw\0", &template(SIGNING, &[]));
+    let parameters = sign_parameters(&[5; 32]);
+    let code = CommandCode::SIGN;
+    with_password(&mut device, code, key, b"pw", &parameters, 0).unwrap();
+}
