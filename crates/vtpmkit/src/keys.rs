@@ -18,10 +18,11 @@ use crate::codes::{
     ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_NULL, ALG_SHA256, ECC_NIST_P256, HT_PERSISTENT,
     HT_TRANSIENT, RC_ATTRIBUTES, RC_BINDING, RC_CURVE, RC_FAILURE, RC_HANDLE, RC_HASH,
     RC_INSUFFICIENT, RC_INTEGRITY, RC_KDF, RC_KEY, RC_OBJECT_MEMORY, RC_REFERENCE_H0, RC_SCHEME,
-    RC_SIZE, RC_SYMMETRIC, RC_TICKET, RC_TYPE, RC_VALUE, RH_NULL, RH_OWNER, ST_CREATION,
-    ST_HASHCHECK, TRANSIENT_FIRST, in_handle, in_parameter,
+    RC_SIZE, RC_SYMMETRIC, RC_TICKET, RC_TYPE, RC_VALUE, RH_ENDORSEMENT, RH_NULL, RH_OWNER,
+    RH_PLATFORM, ST_CREATION, ST_HASHCHECK, TRANSIENT_FIRST, in_handle, in_parameter,
 };
 use crate::crypto::{DIGEST, cfb, hash, hmac, kdfa, mac, random};
+use crate::hash as hash_check;
 use crate::wire::{buffer, end, push_buffer, take};
 
 /// Objects that can be loaded at once: the profile's minimum (PTP 1.05 4.1, `TPM_PT_HR_TRANSIENT_MIN`).
@@ -43,6 +44,9 @@ const SIGNING: u32 = COMMON | SIGN;
 pub(crate) struct Keys {
     /// Made on first use.
     owner: Option<Hierarchy>,
+    /// The proofs for platform and endorsement tickets, made on first use. Those hierarchies have nothing else.
+    platform_proof: Option<[u8; DIGEST]>,
+    endorsement_proof: Option<[u8; DIGEST]>,
     slots: [Option<Object>; SLOTS],
 }
 
@@ -407,6 +411,38 @@ impl Keys {
         Ok(owner)
     }
 
+    /// The proof of a hierarchy that a ticket can name, made if there is none yet.
+    pub(crate) fn proof(&mut self, hierarchy: u32) -> Result<[u8; DIGEST], u32> {
+        let slot = match hierarchy {
+            RH_OWNER => return Ok(self.owner()?.proof),
+            RH_PLATFORM => &mut self.platform_proof,
+            RH_ENDORSEMENT => &mut self.endorsement_proof,
+            _ => return Err(RC_FAILURE),
+        };
+        let proof = match *slot {
+            Some(proof) => proof,
+            None => random()?,
+        };
+        *slot = Some(proof);
+        Ok(proof)
+    }
+
+    /// Whether this device made `proof` for `digest` under `hierarchy`. A proof not yet made has made no ticket.
+    fn made_ticket(&self, hierarchy: u32, digest: &[u8], proof: &[u8]) -> Result<bool, u32> {
+        let secret = match hierarchy {
+            RH_OWNER => self.owner.map(|owner| owner.proof),
+            RH_PLATFORM => self.platform_proof,
+            RH_ENDORSEMENT => self.endorsement_proof,
+            _ => None,
+        };
+        let Some(secret) = secret else {
+            return Ok(false);
+        };
+        // The only scheme here is ECDSA with SHA-256, so that is the algorithm the digest has to have been made with.
+        let expected = hash_check::ticket(&secret, ALG_SHA256, digest)?;
+        Ok(expected.verify_slice(proof).is_ok())
+    }
+
     pub(crate) fn create_primary(&mut self, parameters: &[u8]) -> Result<Output, u32> {
         let wanted = creation(parameters)?;
         let owner = self.owner()?;
@@ -534,7 +570,7 @@ impl Keys {
         })
     }
 
-    /// `TPM2_Sign` with an unrestricted key, so the ticket has to be the null one.
+    /// `TPM2_Sign` with an unrestricted key: the null ticket, or one that `TPM2_Hash` made for this digest.
     pub(crate) fn sign(&self, handle: u32, mut parameters: &[u8]) -> Result<Output, u32> {
         let object = self.object(handle).ok_or(RC_REFERENCE_H0)?;
         let Kind::Signing { key, schemed } = &object.kind else {
@@ -551,12 +587,17 @@ impl Keys {
         let tag = u16::from_be_bytes(take(&mut parameters).ok_or(short)?);
         let hierarchy = u32::from_be_bytes(take(&mut parameters).ok_or(short)?);
         let proof = buffer(&mut parameters).ok_or(short)?;
-        if tag != ST_HASHCHECK || hierarchy != RH_NULL || !proof.is_empty() {
-            return Err(in_parameter(RC_TICKET, 3));
+        let bad_ticket = in_parameter(RC_TICKET, 3);
+        if tag != ST_HASHCHECK || (proof.is_empty() && hierarchy != RH_NULL) {
+            return Err(bad_ticket);
         }
         end(parameters)?;
         if !named && !schemed {
             return Err(in_parameter(RC_SCHEME, 2));
+        }
+        // A ticket that is given is checked, though an unrestricted key needs none (Part 3 20.2).
+        if !proof.is_empty() && !self.made_ticket(hierarchy, digest, proof)? {
+            return Err(bad_ticket);
         }
         let signature: Signature = key.sign_prehash(digest).map_err(|_| RC_FAILURE)?;
         let (r, s) = signature.split_bytes();
