@@ -15,7 +15,10 @@
 //! - A session only authorizes (`TPM2_PCR_Extend`, the key commands of `keys.rs` and the NV commands of `nv.rs`): elsewhere a sessions tag is
 //!   refused with `TPM_RC_AUTH_CONTEXT`,
 //!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
-//!   SHA-256 only; there are no policy sessions and no parameter encryption (see `session.rs`).
+//!   SHA-256 only, as are policy and trial sessions; there is no parameter encryption (see `session.rs`).
+//! - The only policy assertion is `TPM2_PolicyAuthValue` (no `PolicyPassword`, `PolicyPCR`, `PolicyRestart` or any
+//!   other), and only a signing key can have an `authPolicy`: storage parents, NV indexes, PCRs and the owner hierarchy
+//!   take no policy. `PolicyAuthValue` and `PolicyGetDigest` take no audit or encryption session.
 //! - PCR banks cannot be reallocated, and `TPM2_PCR_Reset` and `TPM2_PCR_Event` are not implemented.
 //! - `TPM2_Shutdown` is not implemented, so `Startup(STATE)` never has a saved state and is always refused.
 //! - `TPM2_GetCapability` answers `TPM_CAP_TPM_PROPERTIES` only, with a few properties; other categories are refused
@@ -25,10 +28,11 @@
 use crate::codes::{
     CAP_TPM_PROPERTIES, CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_HASH,
     CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE,
-    CC_PCR_EXTEND, CC_PCR_READ, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, HT_SESSIONS,
-    HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE,
-    RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND,
-    ST_SESSIONS, SU_CLEAR, in_handle, in_parameter,
+    CC_PCR_EXTEND, CC_PCR_READ, CC_POLICY_AUTH_VALUE, CC_POLICY_GET_DIGEST, CC_SIGN,
+    CC_START_AUTH_SESSION, CC_STARTUP, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING,
+    RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS,
+    RC_VALUE, RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, in_handle,
+    in_parameter,
 };
 use crate::codes::{CC_GET_RANDOM, CC_READ_PUBLIC};
 use crate::crypto::random;
@@ -122,7 +126,9 @@ impl Device {
             | CC_NV_READ
             | CC_READ_PUBLIC
             | CC_GET_RANDOM
-            | CC_HASH),
+            | CC_HASH
+            | CC_POLICY_AUTH_VALUE
+            | CC_POLICY_GET_DIGEST),
         ) = code
         else {
             return Err(RC_COMMAND_CODE);
@@ -141,6 +147,8 @@ impl Device {
                 | CC_READ_PUBLIC
                 | CC_GET_RANDOM
                 | CC_HASH
+                | CC_POLICY_AUTH_VALUE
+                | CC_POLICY_GET_DIGEST
         ) {
             return self.authorized(tag, code, rest);
         }
@@ -156,6 +164,8 @@ impl Device {
             CC_READ_PUBLIC => self.keys.read_public(rest),
             CC_GET_RANDOM => get_random(rest),
             CC_HASH => hash::command(&mut self.keys, rest),
+            CC_POLICY_AUTH_VALUE => self.sessions.policy_auth_value(rest),
+            CC_POLICY_GET_DIGEST => self.sessions.policy_get_digest(rest),
             _ => get_capability(rest),
         }
         .map(Reply::Plain)
@@ -189,6 +199,8 @@ impl Device {
             (CC_PCR_EXTEND, _) if handle == RH_NULL || handle < pcr::COUNT => Entity {
                 name: handle.to_be_bytes().to_vec(),
                 auth: Vec::new(),
+                policy: None,
+                user_with_auth: true,
             },
             (CC_PCR_EXTEND, _) => return Err(in_handle(RC_VALUE, 1)),
             _ => self.keys.entity(
@@ -199,9 +211,7 @@ impl Device {
         if tag != ST_SESSIONS {
             return Err(RC_AUTH_MISSING);
         }
-        let authorization = self
-            .sessions
-            .authorize(&mut rest, code, &entity.name, &entity.auth)?;
+        let authorization = self.sessions.authorize(&mut rest, code, &entity)?;
         let output = match code {
             CC_CREATE_PRIMARY => self.keys.create_primary(rest)?,
             CC_CREATE => self.keys.create(handle, rest)?,
@@ -229,9 +239,9 @@ impl Device {
                 Output::default()
             }
         };
-        let session =
-            self.sessions
-                .acknowledge(authorization, code, &output.parameters, &entity.auth)?;
+        let session = self
+            .sessions
+            .acknowledge(authorization, code, &output.parameters)?;
         // The response handle, parameterSize, the parameters and the session.
         let mut reply = output
             .handle
