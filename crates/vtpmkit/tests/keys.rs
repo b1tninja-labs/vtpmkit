@@ -481,10 +481,10 @@ fn keys_are_used_only_for_what_they_are() {
     let code = with_password(&mut device, CommandCode::SIGN, handle, &[], &short, 0).unwrap_err();
     assert_eq!(name(code), "TPM_RC_SIZE");
     let mut ticket = parameters.clone();
-    // The ticket's hierarchy.
+    // The ticket's hierarchy, now a value that is none.
     ticket[39] = 0x01;
     let code = with_password(&mut device, CommandCode::SIGN, handle, &[], &ticket, 0).unwrap_err();
-    assert_eq!(name(code), "TPM_RC_TICKET");
+    assert_eq!(name(code), "TPM_RC_VALUE");
 }
 
 #[test]

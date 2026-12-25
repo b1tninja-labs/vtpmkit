@@ -634,8 +634,11 @@ impl Keys {
         let hierarchy = u32::from_be_bytes(take(&mut parameters).ok_or(short)?);
         let proof = buffer(&mut parameters).ok_or(short)?;
         let bad_ticket = in_parameter(RC_TICKET, 3);
-        if tag != ST_HASHCHECK || (proof.is_empty() && hierarchy != RH_NULL) {
+        if tag != ST_HASHCHECK {
             return Err(bad_ticket);
+        }
+        if ![RH_OWNER, RH_PLATFORM, RH_ENDORSEMENT, RH_NULL].contains(&hierarchy) {
+            return Err(in_parameter(RC_VALUE, 3));
         }
         end(parameters)?;
         if !named && !schemed {

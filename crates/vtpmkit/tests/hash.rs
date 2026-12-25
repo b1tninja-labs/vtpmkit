@@ -181,10 +181,12 @@ fn a_ticket_that_was_not_made_for_this_is_refused() {
     assert_eq!(refused(&mut device, key, &as_from(PLATFORM)), BAD_TICKET);
     hashed(&mut device, b"message", SHA256_ID, PLATFORM);
     hashed(&mut device, b"message", SHA256_ID, ENDORSEMENT);
-    for hierarchy in [PLATFORM, ENDORSEMENT, NULL, 0x4000_0009] {
+    for hierarchy in [PLATFORM, ENDORSEMENT, NULL] {
         let code = refused(&mut device, key, &as_from(hierarchy));
         assert_eq!(code, BAD_TICKET, "{hierarchy:#x}");
     }
+    // Not a hierarchy at all.
+    assert_eq!(refused(&mut device, key, &as_from(0x4000_0009)), 0x3C4);
 
     // Another digest.
     let mut moved = hashed(&mut device, b"another", SHA256_ID, OWNER);
@@ -262,7 +264,7 @@ fn hash_refuses_what_it_cannot_take() {
 }
 
 #[test]
-fn a_good_ticket_under_another_tag_or_with_no_proof_is_refused() {
+fn a_ticket_under_another_tag_is_refused_and_an_empty_one_is_not_looked_at() {
     let mut device = started();
     let (key, _) = signing_key(&mut device);
     let good = hashed(&mut device, b"message", SHA256_ID, OWNER);
@@ -277,6 +279,19 @@ fn a_good_ticket_under_another_tag_or_with_no_proof_is_refused() {
         proof: Vec::new(),
         ..good.clone()
     };
-    assert_eq!(refused(&mut device, key, &empty), BAD_TICKET);
+    // An unrestricted key checks a ticket only if there is one, so an empty one may name any hierarchy.
+    for hierarchy in [OWNER, PLATFORM, ENDORSEMENT, NULL] {
+        let of = Hashed {
+            hierarchy,
+            ..empty.clone()
+        };
+        assert!(sign(&mut device, key, &of).is_ok(), "{hierarchy:#x}");
+    }
+    // It still has to be a hierarchy: TPM_RC_VALUE about parameter 3.
+    let nowhere = Hashed {
+        hierarchy: 0x4000_0009,
+        ..empty.clone()
+    };
+    assert_eq!(refused(&mut device, key, &nowhere), 0x3C4);
     assert!(sign(&mut device, key, &good).is_ok());
 }
