@@ -1,4 +1,5 @@
-//! ECC P-256 keys under the owner hierarchy: `TPM2_CreatePrimary`, `TPM2_Create`, `TPM2_Load` and `TPM2_Sign`.
+//! ECC P-256 keys under the owner hierarchy: `TPM2_CreatePrimary`, `TPM2_Create`, `TPM2_Load`, `TPM2_ReadPublic` and
+//! `TPM2_Sign`.
 //!
 //! Basis: Library Rev 01.59 Part 3 12.1, 12.2, 20.2 and 24.1; Part 1 22.2 to 22.5 (the private area), 26.5 (Qualified
 //! Name), 27.8 (creation data); Part 2 `TPMT_PUBLIC`, `TPMA_OBJECT`, `TPMS_CREATION_DATA`, `TPMT_TK_CREATION`.
@@ -64,6 +65,8 @@ struct Hierarchy {
 }
 
 struct Object {
+    /// The `TPMT_PUBLIC` that `name` is the digest of.
+    public: Vec<u8>,
     name: Vec<u8>,
     qualified_name: Vec<u8>,
     auth: Vec<u8>,
@@ -439,6 +442,7 @@ impl Keys {
         let name = created(&mut out, owner, &public, parent, wanted.outside)?;
         push_buffer(&mut out, &name);
         let handle = self.load_into_slot(Object {
+            public,
             qualified_name: name_of(&[&hierarchy, &name]),
             name,
             auth: wanted.auth.to_vec(),
@@ -523,6 +527,7 @@ impl Keys {
         let mut out = Vec::new();
         push_buffer(&mut out, &name);
         let handle = self.load_into_slot(Object {
+            public: octets.to_vec(),
             name,
             qualified_name,
             auth,
@@ -532,6 +537,22 @@ impl Keys {
             handle: Some(handle),
             parameters: out,
         })
+    }
+
+    /// `TPM2_ReadPublic`: a handle and no parameters. It needs no authorization.
+    pub(crate) fn read_public(&self, mut from: &[u8]) -> Result<Vec<u8>, u32> {
+        let handle = take(&mut from)
+            .map(u32::from_be_bytes)
+            .ok_or(in_handle(RC_INSUFFICIENT, 1))?;
+        // The same handles name an object here as in a command that authorizes one.
+        self.entity(handle, false)?;
+        end(from)?;
+        let object = self.object(handle).ok_or(RC_REFERENCE_H0)?;
+        let mut out = Vec::new();
+        push_buffer(&mut out, &object.public);
+        push_buffer(&mut out, &object.name);
+        push_buffer(&mut out, &object.qualified_name);
+        Ok(out)
     }
 
     /// `TPM2_Sign` with an unrestricted key, so the ticket has to be the null one.

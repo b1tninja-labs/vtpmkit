@@ -7,6 +7,7 @@
 //! - Part 3 6.1: a failed command is answered with the no-sessions tag; an unrecognised command tag is answered with
 //!   `TPM_ST_RSP_COMMAND` and `TPM_RC_BAD_TAG`. Part 2 6.6.1 words the second case differently; this follows Part 3.
 //! - Part 3 9.3 (`TPM2_Startup`), 30.2 (`TPM2_GetCapability`) 22 (PCRs, in `pcr.rs`), and sessions, in `session.rs`.
+//! - Part 3 12.4 (`TPM2_ReadPublic`, in `keys.rs`) and 16.1 (`TPM2_GetRandom`).
 //! - Part 2 Tables 23, 101, 113 and 119 for layouts; values are in `codes.rs`.
 //!
 //! Gaps against those clauses, all deliberate for now:
@@ -29,11 +30,13 @@ use crate::codes::{
     RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND,
     ST_SESSIONS, SU_CLEAR, in_handle, in_parameter,
 };
+use crate::codes::{CC_GET_RANDOM, CC_READ_PUBLIC};
+use crate::crypto::random;
 use crate::keys::{Entity, Keys, Output};
 use crate::nv::{Access, Nv};
 use crate::pcr::{self, Pcrs};
 use crate::session::Sessions;
-use crate::wire::{end, length, take};
+use crate::wire::{end, length, push_buffer, take};
 
 /// Octets in a command or response header: tag, size and code.
 const HEADER_LEN: usize = 10;
@@ -115,7 +118,9 @@ impl Device {
             | CC_NV_UNDEFINE_SPACE
             | CC_NV_READ_PUBLIC
             | CC_NV_WRITE
-            | CC_NV_READ),
+            | CC_NV_READ
+            | CC_READ_PUBLIC
+            | CC_GET_RANDOM),
         ) = code
         else {
             return Err(RC_COMMAND_CODE);
@@ -131,6 +136,8 @@ impl Device {
                 | CC_START_AUTH_SESSION
                 | CC_FLUSH_CONTEXT
                 | CC_NV_READ_PUBLIC
+                | CC_READ_PUBLIC
+                | CC_GET_RANDOM
         ) {
             return self.authorized(tag, code, rest);
         }
@@ -143,6 +150,8 @@ impl Device {
             CC_START_AUTH_SESSION => self.sessions.start(rest),
             CC_FLUSH_CONTEXT => self.flush(rest),
             CC_NV_READ_PUBLIC => self.nv.read_public(rest),
+            CC_READ_PUBLIC => self.keys.read_public(rest),
+            CC_GET_RANDOM => get_random(rest),
             _ => get_capability(rest),
         }
         .map(Reply::Plain)
@@ -267,6 +276,21 @@ enum Reply {
     Plain(Vec<u8>),
     /// Any response handle, `parameterSize`, parameters and the session's answer.
     Authorized(Vec<u8>),
+}
+
+/// The most `TPM2_GetRandom` returns: what a `TPM2B_DIGEST` holds here, a SHA-384 digest.
+const MAX_RANDOM: usize = 48;
+
+/// `TPM2_GetRandom`: asking for more than fits is not an error (Part 3 16.1).
+fn get_random(mut parameters: &[u8]) -> Result<Vec<u8>, u32> {
+    let wanted = take(&mut parameters)
+        .map(u16::from_be_bytes)
+        .ok_or(in_parameter(RC_INSUFFICIENT, 1))?;
+    end(parameters)?;
+    let octets = random::<MAX_RANDOM>()?;
+    let mut out = Vec::new();
+    push_buffer(&mut out, &octets[..usize::from(wanted).min(MAX_RANDOM)]);
+    Ok(out)
 }
 
 /// `TPM2_GetCapability`: the capability, the first property wanted and how many.

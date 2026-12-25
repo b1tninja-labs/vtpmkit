@@ -3,9 +3,9 @@
 A software TPM 2.0 device that lives in memory: command bytes in, response bytes out. It is for tests and lab work that
 need no hardware. It is not a hardware TPM, claims no conformance, and protects nothing.
 
-It implements fifteen commands: `TPM2_Startup`; the properties query of `TPM2_GetCapability`; `TPM2_PCR_Read` and
+It implements seventeen commands: `TPM2_Startup`; the properties query of `TPM2_GetCapability`; `TPM2_PCR_Read` and
 `TPM2_PCR_Extend` on SHA-256 and SHA-384 banks; unbound HMAC sessions (`TPM2_StartAuthSession`, `TPM2_FlushContext`);
-`TPM2_CreatePrimary`, `Create`, `Load` and `Sign` with ECC P-256 keys under the owner hierarchy; and
+`TPM2_CreatePrimary`, `Create`, `Load` and `ReadPublic` and `Sign` with ECC P-256 keys under the owner hierarchy; `TPM2_GetRandom`; and
 `TPM2_NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write` and `Read`. Everything is lost when the device is dropped.
 There is no attestation command, endorsement key or guest transport.
 

@@ -20,6 +20,8 @@ pub(crate) const CC_STARTUP: u32 = 0x0000_0144;
 pub(crate) const CC_GET_CAPABILITY: u32 = 0x0000_017A;
 pub(crate) const CC_PCR_READ: u32 = 0x0000_017E;
 pub(crate) const CC_PCR_EXTEND: u32 = 0x0000_0182;
+pub(crate) const CC_READ_PUBLIC: u32 = 0x0000_0173;
+pub(crate) const CC_GET_RANDOM: u32 = 0x0000_017B;
 
 pub(crate) const RC_SUCCESS: u32 = 0x000;
 pub(crate) const RC_BAD_TAG: u32 = 0x01E;

@@ -594,3 +594,76 @@ fn a_persistent_handle_names_nothing_here() {
     let refused = with_password(&mut device, code, 0x8100_0000, &[], &parameters, 0).unwrap_err();
     assert_eq!(refused.0, 0x18B);
 }
+
+/// `TPM2_ReadPublic`: no sessions, one handle. `trailing` is what follows the handle.
+fn read_public(device: &mut Device, handle: u32, trailing: &[u8]) -> Result<Vec<u8>, ResponseCode> {
+    exchange(
+        device,
+        SessionsTag::NoSessions,
+        CommandCode::READ_PUBLIC,
+        &[handle],
+        &[],
+        trailing,
+        0,
+    )
+    .map(|(_, reply)| reply)
+}
+
+/// `outPublic`, `name` and `qualifiedName`.
+fn public_area(reply: &[u8]) -> [Vec<u8>; 3] {
+    let mut r = Reader::new(reply);
+    let parts = [(); 3].map(|()| take_sized(&mut r));
+    r.finish().unwrap();
+    parts
+}
+
+fn qualified(parent: &[u8], name: &[u8]) -> Vec<u8> {
+    [&[0, 0x0B][..], &hash(&[parent, name])].concat()
+}
+
+#[test]
+fn a_loaded_object_shows_its_public_area_and_names_without_authorization() {
+    let mut device = started();
+    let (parent, top) = primary(&mut device, &[]);
+    let top_qualified = qualified(&OWNER.to_be_bytes(), &top.name);
+    let reply = read_public(&mut device, parent, &[]).unwrap();
+    assert_eq!(
+        public_area(&reply),
+        [top.public, top.name, top_qualified.clone()]
+    );
+
+    // A key with a password shows the same without it.
+    let child = create(&mut device, parent, b"secret");
+    let (handle, _) = load(&mut device, parent, &child.private, &child.public).unwrap();
+    let reply = read_public(&mut device, handle, &[]).unwrap();
+    let expected = qualified(&top_qualified, &child.name);
+    assert_eq!(public_area(&reply), [child.public, child.name, expected]);
+}
+
+#[test]
+fn only_a_loaded_object_has_a_public_area_to_read() {
+    let mut device = started();
+    let (handle, _) = primary(&mut device, &[]);
+    for (wrong, expected) in [
+        (OWNER, 0x184),
+        (PermanentHandle::NULL.0, 0x184),
+        (0x0100_0000, 0x184),
+        (0x8100_0000, 0x18B),
+        (handle + 1, 0x910),
+    ] {
+        let code = read_public(&mut device, wrong, &[]).unwrap_err();
+        assert_eq!(code, ResponseCode(expected), "{wrong:#x}");
+    }
+    assert_eq!(
+        read_public(&mut device, handle, &[0]),
+        Err(ResponseCode::SIZE)
+    );
+    // A command that ends inside its handle.
+    let short = [0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x73, 0x80, 0];
+    assert_eq!(device.execute(&short)[6..], [0, 0, 0x01, 0x9A]);
+    flush(&mut device, handle).unwrap();
+    assert_eq!(
+        read_public(&mut device, handle, &[]),
+        Err(ResponseCode::REFERENCE_H0)
+    );
+}
