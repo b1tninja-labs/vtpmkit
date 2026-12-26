@@ -8,12 +8,13 @@
 //! parameters and nonces, proves knowledge of no secret, and may be left out (19.6.15).
 //!
 //! Policy sessions (Part 1 19.7, Part 3 11.2, 23.7, 23.17 to 23.19): the assertions are `TPM2_PolicyAuthValue`,
-//! `TPM2_PolicyPassword` and `TPM2_PolicyPCR`. The first puts the `authValue` into the HMAC key, the second has it sent
+//! `TPM2_PolicyPassword`, `TPM2_PolicyPCR`, `TPM2_PolicyCommandCode` (23.11) and `TPM2_PolicyOR` (23.6). The first puts the `authValue` into the HMAC key, the second has it sent
 //! in the clear in the `hmac` field; both add the same to the digest and the later one decides. Without either the key
 //! is empty. A policy session authorizes only an entity that has a policy (here a signing key) whose `authPolicy` equals
 //! the session's digest and, after `TPM2_PolicyPCR`, only while the PCR update counter is what it was then. After a use
-//! that keeps it loaded, or `TPM2_PolicyRestart`, it is as new. A trial session authorizes nothing. No assertion sets a
-//! time, `cpHash`, command code or locality, so none of them is checked.
+//! that keeps it loaded, or `TPM2_PolicyRestart`, it is as new. After `TPM2_PolicyCommandCode` it authorizes only that
+//! command. `TPM2_PolicyOR` replaces the digest alone, if the digest is on its list; a trial session is not asked.
+//! A trial session authorizes nothing. No assertion sets a time, `cpHash` or locality, so none of them is checked.
 //!
 //! The counter is that of `pcr.rs`: a change to PCR 16 or 21 to 23 does not advance it, so a session outlives one even
 //! when its policy covers that PCR (Part 1 17.9, PTP 1.05 Table 6).
@@ -21,13 +22,14 @@
 use hmac::Mac;
 
 use crate::codes::{
-    ALG_NULL, ALG_SHA256, CC_POLICY_AUTH_VALUE, CC_POLICY_PCR, HMAC_SESSION_FIRST,
-    HT_POLICY_SESSION, HT_SESSIONS, POLICY_SESSION_FIRST, RC_ATTRIBUTES, RC_AUTH_UNAVAILABLE,
-    RC_AUTHSIZE, RC_BAD_AUTH, RC_FAILURE, RC_HANDLE, RC_HASH, RC_INSUFFICIENT, RC_NONCE,
-    RC_PCR_CHANGED, RC_POLICY_FAIL, RC_REFERENCE_H0, RC_REFERENCE_S0, RC_RESERVED_BITS,
-    RC_SESSION_HANDLES, RC_SIZE, RC_SYMMETRIC, RC_VALUE, RH_NULL, RS_PW, SE_HMAC, SE_POLICY,
-    SE_TRIAL, in_handle, in_parameter, in_session,
+    ALG_NULL, ALG_SHA256, CC_POLICY_AUTH_VALUE, CC_POLICY_COMMAND_CODE, CC_POLICY_OR,
+    CC_POLICY_PCR, HMAC_SESSION_FIRST, HT_POLICY_SESSION, HT_SESSIONS, POLICY_SESSION_FIRST,
+    RC_ATTRIBUTES, RC_AUTH_UNAVAILABLE, RC_AUTHSIZE, RC_BAD_AUTH, RC_FAILURE, RC_HANDLE, RC_HASH,
+    RC_INSUFFICIENT, RC_NONCE, RC_PCR_CHANGED, RC_POLICY_CC, RC_POLICY_FAIL, RC_REFERENCE_H0,
+    RC_REFERENCE_S0, RC_RESERVED_BITS, RC_SESSION_HANDLES, RC_SIZE, RC_SYMMETRIC, RC_VALUE,
+    RH_NULL, RS_PW, SE_HMAC, SE_POLICY, SE_TRIAL, in_handle, in_parameter, in_session,
 };
+use crate::commands;
 use crate::crypto::{DIGEST, hash, hmac, mac, random};
 use crate::keys::{Entity, trimmed};
 use crate::pcr::Pcrs;
@@ -40,6 +42,8 @@ const LEAST_NONCE: usize = 16;
 const CONTINUE: u8 = 0x01;
 /// The longest `pcrDigest`: a `TPM2B_DIGEST` holds the largest digest implemented, SHA-384.
 const MOST_DIGEST: usize = 48;
+/// The entries that a `TPM2_PolicyOR` list may have (Part 2 `TPML_DIGEST`).
+const OR_LIST: core::ops::RangeInclusive<u32> = 2..=8;
 
 #[derive(Debug, Default)]
 pub(crate) struct Sessions {
@@ -64,6 +68,8 @@ struct Policy {
     /// `pcrUpdateCounter` as the first `TPM2_PolicyPCR` found it. The reference code marks "not set" with zero, which
     /// is a count that this device can have, so it is kept apart.
     pcr_counter: Option<u32>,
+    /// The one command that `TPM2_PolicyCommandCode` allows the session to authorize.
+    command_code: Option<u32>,
 }
 
 /// How a policy wants the entity's `authValue`: `isAuthValueNeeded` and `isPasswordNeeded`, never both.
@@ -215,6 +221,10 @@ impl Sessions {
             None => without_policy()?,
             Some(policy) => {
                 let wanted = entity.policy.as_deref().ok_or(RC_AUTH_UNAVAILABLE)?;
+                // Before the digest, as Part 3 5.6 lists them.
+                if policy.command_code.is_some_and(|bound| bound != code) {
+                    return Err(in_session(RC_POLICY_CC, 1));
+                }
                 // An empty authPolicy is no digest's equal.
                 if wanted != policy.digest {
                     return Err(in_session(RC_POLICY_FAIL, 1));
@@ -387,6 +397,51 @@ impl Sessions {
             policy.pcr_counter = Some(now);
         }
         policy.extend(CC_POLICY_PCR, &[command, digest]);
+        Ok(Vec::new())
+    }
+
+    /// `TPM2_PolicyCommandCode` (Part 3 23.11).
+    pub(crate) fn policy_command_code(&mut self, mut command: &[u8]) -> Result<Vec<u8>, u32> {
+        let policy = self.policy(&mut command)?;
+        let code = take(&mut command).map(u32::from_be_bytes);
+        let code = code.ok_or(in_parameter(RC_INSUFFICIENT, 1))?;
+        end(command)?;
+        if policy.command_code.is_some_and(|bound| bound != code) {
+            return Err(in_parameter(RC_VALUE, 1));
+        }
+        if commands::find(code).is_none() {
+            return Err(in_parameter(RC_POLICY_CC, 1));
+        }
+        policy.extend(CC_POLICY_COMMAND_CODE, &[&code.to_be_bytes()]);
+        policy.command_code = Some(code);
+        Ok(Vec::new())
+    }
+
+    /// `TPM2_PolicyOR` (Part 3 23.6): the digest, not the rest of the context, starts over.
+    pub(crate) fn policy_or(&mut self, mut command: &[u8]) -> Result<Vec<u8>, u32> {
+        let policy = self.policy(&mut command)?;
+        let short = in_parameter(RC_INSUFFICIENT, 1);
+        let count = take(&mut command).map(u32::from_be_bytes).ok_or(short)?;
+        if !OR_LIST.contains(&count) {
+            return Err(in_parameter(RC_SIZE, 1));
+        }
+        let mut list = Vec::new();
+        let mut matched = policy.trial;
+        for _ in 0..count {
+            let size = usize::from(take(&mut command).map(u16::from_be_bytes).ok_or(short)?);
+            if size > MOST_DIGEST {
+                return Err(in_parameter(RC_SIZE, 1));
+            }
+            let entry = take_slice(&mut command, size).ok_or(short)?;
+            matched |= entry == policy.digest;
+            list.extend_from_slice(entry);
+        }
+        end(command)?;
+        if !matched {
+            return Err(in_parameter(RC_VALUE, 1));
+        }
+        policy.digest = [0; DIGEST];
+        policy.extend(CC_POLICY_OR, &[&list]);
         Ok(Vec::new())
     }
 

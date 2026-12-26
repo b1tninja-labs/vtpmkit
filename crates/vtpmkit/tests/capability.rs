@@ -15,7 +15,7 @@ use vtpmkit::Device;
 const OWNER: u32 = 0x4000_0001;
 
 /// Every command the device implements, as `TPM_CAP_COMMANDS` names it. A new command needs its `TPMA_CC` here.
-const COMMANDS: [u32; 29] = [
+const COMMANDS: [u32; 31] = [
     0x0440_0122, // NV_UndefineSpace
     0x0240_012A, // NV_DefineSpace
     0x1200_0131, // CreatePrimary
@@ -34,6 +34,8 @@ const COMMANDS: [u32; 29] = [
     0x0000_0165, // FlushContext
     0x0200_0169, // NV_ReadPublic
     0x0200_016B, // PolicyAuthValue
+    0x0200_016C, // PolicyCommandCode
+    0x0200_0171, // PolicyOR
     0x0200_0173, // ReadPublic
     0x1400_0176, // StartAuthSession
     0x0000_017A, // GetCapability
@@ -157,7 +159,7 @@ fn the_commands_are_listed_with_their_attributes() {
             "{first:#x}"
         );
     }
-    assert_eq!(commands(&mut device, 0x18C, 1), (false, vec![COMMANDS[28]]));
+    assert_eq!(commands(&mut device, 0x18C, 1), (false, vec![COMMANDS[30]]));
     assert_eq!(commands(&mut device, 0x18D, 9), (false, Vec::new()));
     assert_eq!(commands(&mut device, 0, 0), (true, Vec::new()));
 }

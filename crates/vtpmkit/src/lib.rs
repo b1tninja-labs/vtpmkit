@@ -12,12 +12,13 @@
 //!
 //! Implemented: `TPM2_Startup`, `Shutdown`, `GetCapability` (algorithms, handles, commands, PCRs and TPM properties),
 //! `PCR_Read`, `PCR_Extend`, `PCR_Event`, `PCR_Reset`, `StartAuthSession` (unbound, unsalted, SHA-256; HMAC, policy and
-//! trial), `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyRestart`, `PolicyGetDigest`, `FlushContext`,
+//! trial), `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR`, `PolicyRestart`,
+//! `PolicyGetDigest`, `FlushContext`,
 //! `CreatePrimary`, `Create`, `Load`, `ReadPublic`, `Sign` (ECC P-256, owner hierarchy), `GetRandom`, `Hash` (SHA-256 and
 //! SHA-384, with the hash-check ticket that `Sign` verifies) and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`,
 //! `Write`, `Increment`, `SetBits`, `Extend`, `Read` (ordinary, counter, bit field and extend indexes). Nothing is
 //! persisted. A policy session authorizes only `Sign` with a signing key that has an `authPolicy`, and the only
-//! assertions are `PolicyAuthValue`, `PolicyPassword` and `PolicyPCR`: there is no policy
+//! assertions are `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode` and `PolicyOR`: there is no policy
 //! on storage keys, NV indexes, PCRs or the owner. There is no parameter encryption, dictionary attack protection,
 //! attestation command or endorsement key; the platform and endorsement hierarchies have only a proof for hash-check
 //! tickets.
