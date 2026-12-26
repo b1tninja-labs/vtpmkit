@@ -169,17 +169,29 @@ impl Pcrs {
         }
         let data = take_slice(&mut parameters, size).ok_or(short)?;
         end(parameters)?;
+        self.extend_event(
+            pcr,
+            &[Bank::Sha256, Bank::Sha384].map(|bank| bank.digest(data)),
+        )
+    }
+
+    /// Extends an event's digests, one for each bank in `Bank` order, into the PCR, if there is one, and returns them as
+    /// a `TPML_DIGEST_VALUES`. Nothing changes if the PCR cannot be extended.
+    pub(crate) fn extend_event(
+        &mut self,
+        pcr: Option<u32>,
+        digests: &[Vec<u8>; Bank::COUNT],
+    ) -> Result<Vec<u8>, u32> {
         if let Some(index) = pcr {
             extendable(index)?;
         }
         let mut out = length(Bank::COUNT).to_be_bytes().to_vec();
-        for bank in [Bank::Sha256, Bank::Sha384] {
-            let digest = bank.digest(data);
+        for (bank, digest) in [Bank::Sha256, Bank::Sha384].into_iter().zip(digests) {
             if let Some(index) = pcr {
-                self.apply(index, bank, &digest);
+                self.apply(index, bank, digest);
             }
             out.extend_from_slice(&bank.alg().to_be_bytes());
-            out.extend_from_slice(&digest);
+            out.extend_from_slice(digest);
         }
         Ok(out)
     }

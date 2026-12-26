@@ -44,28 +44,48 @@ pub(crate) fn command(keys: &mut Keys, mut parameters: &[u8]) -> Result<Vec<u8>,
         ALG_SHA384 => Sha384::digest(data).to_vec(),
         _ => return Err(in_parameter(RC_HASH, 2)),
     };
-    let hierarchy = take(&mut parameters).map(u32::from_be_bytes);
-    let hierarchy = hierarchy.ok_or(short(3))?;
-    if ![RH_OWNER, RH_PLATFORM, RH_ENDORSEMENT, RH_NULL].contains(&hierarchy) {
-        return Err(in_parameter(RC_VALUE, 3));
-    }
+    let hierarchy = hierarchy(&mut parameters, 3)?;
     end(parameters)?;
 
     // No ticket for what could pass for a structure the TPM made itself. Data too short to start with the value gets one,
     // as in the Part 3 actions.
-    let (hierarchy, proof) =
-        if hierarchy == RH_NULL || data.starts_with(&TPM_GENERATED_VALUE.to_be_bytes()) {
-            (RH_NULL, Vec::new())
-        } else {
-            let mac = ticket(&keys.proof(hierarchy)?, alg, &digest)?;
-            (hierarchy, mac.finalize().into_bytes().to_vec())
-        };
+    let safe = !data.starts_with(&TPM_GENERATED_VALUE.to_be_bytes());
     let mut out = Vec::new();
     push_buffer(&mut out, &digest);
+    validation(&mut out, keys, hierarchy, safe, alg, &digest)?;
+    Ok(out)
+}
+
+/// A `TPMI_RH_HIERARCHY+`, as parameter `n`.
+pub(crate) fn hierarchy(from: &mut &[u8], n: u32) -> Result<u32, u32> {
+    let hierarchy = take(from).map(u32::from_be_bytes);
+    let hierarchy = hierarchy.ok_or(in_parameter(RC_INSUFFICIENT, n))?;
+    if [RH_OWNER, RH_PLATFORM, RH_ENDORSEMENT, RH_NULL].contains(&hierarchy) {
+        Ok(hierarchy)
+    } else {
+        Err(in_parameter(RC_VALUE, n))
+    }
+}
+
+/// Appends the `TPMT_TK_HASHCHECK`: the null ticket for the null hierarchy and for data that is not safe to sign.
+pub(crate) fn validation(
+    out: &mut Vec<u8>,
+    keys: &mut Keys,
+    hierarchy: u32,
+    safe: bool,
+    alg: u16,
+    digest: &[u8],
+) -> Result<(), u32> {
+    let (hierarchy, proof) = if hierarchy == RH_NULL || !safe {
+        (RH_NULL, Vec::new())
+    } else {
+        let mac = ticket(&keys.proof(hierarchy)?, alg, digest)?;
+        (hierarchy, mac.finalize().into_bytes().to_vec())
+    };
     out.extend_from_slice(&ST_HASHCHECK.to_be_bytes());
     out.extend_from_slice(&hierarchy.to_be_bytes());
-    push_buffer(&mut out, &proof);
-    Ok(out)
+    push_buffer(out, &proof);
+    Ok(())
 }
 
 #[cfg(test)]

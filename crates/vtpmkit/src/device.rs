@@ -9,12 +9,13 @@
 //! - Part 3 9.3 (`TPM2_Startup`), 9.4 (`TPM2_Shutdown`), 22 (PCRs, in `pcr.rs`), 30.2 (`TPM2_GetCapability`, in
 //!   `capability.rs`), and sessions and policy commands (11.2, 23.7, 23.17 to 23.19), in `session.rs`. The commands
 //!   taken are the rows of `commands.rs`.
+//! - Part 3 17.4 to 17.7 (hash and event sequences, in `sequence.rs`; no HMAC sequences).
 //! - Part 3 12.4 (`TPM2_ReadPublic`, in `keys.rs`) and 16.1 (`TPM2_GetRandom`).
 //! - Part 2 Tables 23, 101, 113 and 119 for layouts; values are in `codes.rs`.
 //!
 //! Gaps against those clauses, all deliberate for now:
 //!
-//! - A session only authorizes (`TPM2_PCR_Extend`, `PCR_Event`, `PCR_Reset`, the key commands of `keys.rs` and the NV commands of `nv.rs`): elsewhere a sessions tag is
+//! - A session only authorizes (`TPM2_PCR_Extend`, `PCR_Event`, `PCR_Reset`, the key commands of `keys.rs`, the NV commands of `nv.rs` and the sequence commands): elsewhere a sessions tag is
 //!   refused with `TPM_RC_AUTH_CONTEXT`,
 //!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
 //!   SHA-256 only, as are policy and trial sessions; there is no parameter encryption (see `session.rs`).
@@ -38,12 +39,16 @@ use crate::codes::{
     RC_COMMAND_SIZE, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_NULL, ST_NO_SESSIONS,
     ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle, in_parameter,
 };
+use crate::codes::{
+    CC_EVENT_SEQUENCE_COMPLETE, CC_HASH_SEQUENCE_START, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE,
+};
 use crate::commands;
 use crate::crypto::random;
 use crate::hash;
 use crate::keys::{Entity, Keys, Output};
 use crate::nv::{Access, Nv};
 use crate::pcr::{self, Pcrs};
+use crate::sequence;
 use crate::session::Sessions;
 use crate::wire::{end, length, push_buffer, take};
 
@@ -141,6 +146,7 @@ impl Device {
             CC_READ_PUBLIC => self.keys.read_public(rest),
             CC_GET_RANDOM => get_random(rest),
             CC_HASH => hash::command(&mut self.keys, rest),
+            CC_HASH_SEQUENCE_START => sequence::start(&mut self.keys, rest),
             CC_POLICY_AUTH_VALUE => self.sessions.policy_auth_value(rest),
             CC_POLICY_GET_DIGEST => self.sessions.policy_get_digest(rest),
             CC_POLICY_PASSWORD => self.sessions.policy_password(rest),
@@ -160,7 +166,8 @@ impl Device {
         .map(Reply::Plain)
     }
 
-    /// A command whose first handle needs authorization. The NV commands on an index have a second handle, which does not.
+    /// A command whose first handle needs authorization. The NV commands on an index have a second handle, which does
+    /// not; `TPM2_EventSequenceComplete` has a second one that does.
     fn authorized(&mut self, tag: u16, code: u32, mut rest: &[u8]) -> Result<Reply, u32> {
         let handle = take(&mut rest)
             .map(u32::from_be_bytes)
@@ -171,7 +178,9 @@ impl Device {
             CC_NV_READ => Some(Access::Read),
             _ => None,
         };
+        // The second handle of a command that has one.
         let mut index = 0;
+        let mut sequence = None;
         let entity = match (code, access) {
             (_, Some(access)) => {
                 index = take(&mut rest)
@@ -185,7 +194,15 @@ impl Device {
                 self.nv.entity(handle, index, access)?
             }
             // The Name of a PCR is its handle, and its authValue is empty (PTP 1.05 4.6).
-            (CC_PCR_EXTEND | CC_PCR_EVENT, _) if handle == RH_NULL || handle < pcr::COUNT => {
+            (CC_PCR_EXTEND | CC_PCR_EVENT | CC_EVENT_SEQUENCE_COMPLETE, _)
+                if handle == RH_NULL || handle < pcr::COUNT =>
+            {
+                if code == CC_EVENT_SEQUENCE_COMPLETE {
+                    index = take(&mut rest)
+                        .map(u32::from_be_bytes)
+                        .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
+                    sequence = Some(self.keys.object_entity(index, 2)?);
+                }
                 Entity {
                     name: handle.to_be_bytes().to_vec(),
                     auth: Vec::new(),
@@ -200,7 +217,9 @@ impl Device {
                 policy: None,
                 user_with_auth: true,
             },
-            (CC_PCR_EXTEND | CC_PCR_EVENT | CC_PCR_RESET, _) => return Err(in_handle(RC_VALUE, 1)),
+            (CC_PCR_EXTEND | CC_PCR_EVENT | CC_PCR_RESET | CC_EVENT_SEQUENCE_COMPLETE, _) => {
+                return Err(in_handle(RC_VALUE, 1));
+            }
             _ => self.keys.entity(
                 handle,
                 matches!(code, CC_CREATE_PRIMARY | CC_NV_DEFINE_SPACE),
@@ -210,18 +229,23 @@ impl Device {
             return Err(RC_AUTH_MISSING);
         }
         let counter = self.pcrs.update_counter();
-        let authorization = self.sessions.authorize(&mut rest, code, &entity, counter)?;
-        let output = self.run_authorized(code, handle, index, rest)?;
-        let session = self
+        let entities: Vec<Entity> = std::iter::once(entity).chain(sequence).collect();
+        let authorizations = self
             .sessions
-            .acknowledge(authorization, code, &output.parameters)?;
-        // The response handle, parameterSize, the parameters and the session.
+            .authorize(&mut rest, code, &entities, counter)?;
+        let output = self.run_authorized(code, handle, index, rest)?;
+        // The response handle, parameterSize, the parameters and the sessions.
         let mut reply = output
             .handle
             .map_or_else(Vec::new, |h| h.to_be_bytes().to_vec());
         reply.extend_from_slice(&length(output.parameters.len()).to_be_bytes());
         reply.extend_from_slice(&output.parameters);
-        reply.extend_from_slice(&session);
+        for authorization in authorizations {
+            let session = self
+                .sessions
+                .acknowledge(authorization, code, &output.parameters)?;
+            reply.extend_from_slice(&session);
+        }
         Ok(Reply::Authorized(reply))
     }
 
@@ -280,6 +304,27 @@ impl Device {
                 Output {
                     handle: None,
                     parameters: self.pcrs.event(pcr, rest)?,
+                }
+            }
+            CC_SEQUENCE_UPDATE => {
+                sequence::update(&mut self.keys, handle, rest)?;
+                Output::default()
+            }
+            CC_SEQUENCE_COMPLETE => Output {
+                handle: None,
+                parameters: sequence::complete(&mut self.keys, handle, rest)?,
+            },
+            CC_EVENT_SEQUENCE_COMPLETE => {
+                let pcr = (handle != RH_NULL).then_some(handle);
+                Output {
+                    handle: None,
+                    parameters: sequence::event_complete(
+                        &mut self.keys,
+                        &mut self.pcrs,
+                        pcr,
+                        index,
+                        rest,
+                    )?,
                 }
             }
             // A row of the table with no arm here.

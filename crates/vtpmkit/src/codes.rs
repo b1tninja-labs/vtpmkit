@@ -36,11 +36,17 @@ pub(crate) const CC_PCR_EVENT: u32 = 0x0000_013C;
 pub(crate) const CC_PCR_RESET: u32 = 0x0000_013D;
 pub(crate) const CC_SHUTDOWN: u32 = 0x0000_0145;
 
+pub(crate) const CC_SEQUENCE_COMPLETE: u32 = 0x0000_013E;
+pub(crate) const CC_SEQUENCE_UPDATE: u32 = 0x0000_015C;
+pub(crate) const CC_EVENT_SEQUENCE_COMPLETE: u32 = 0x0000_0185;
+pub(crate) const CC_HASH_SEQUENCE_START: u32 = 0x0000_0186;
+
 pub(crate) const RC_SUCCESS: u32 = 0x000;
 pub(crate) const RC_BAD_TAG: u32 = 0x01E;
 // Format zero: `RC_VER1 + n`, and `RC_WARN + n` for the warnings.
 pub(crate) const RC_INITIALIZE: u32 = 0x100;
 pub(crate) const RC_FAILURE: u32 = 0x101;
+pub(crate) const RC_SEQUENCE: u32 = 0x103;
 pub(crate) const RC_PCR_CHANGED: u32 = 0x128;
 pub(crate) const RC_AUTH_MISSING: u32 = 0x125;
 pub(crate) const RC_COMMAND_SIZE: u32 = 0x142;
@@ -65,6 +71,7 @@ pub(crate) const RC_RESERVED_BITS: u32 = 0xA1;
 pub(crate) const RC_HASH: u32 = 0x083;
 pub(crate) const RC_VALUE: u32 = 0x084;
 pub(crate) const RC_HANDLE: u32 = 0x08B;
+pub(crate) const RC_MODE: u32 = 0x089;
 pub(crate) const RC_KDF: u32 = 0x08C;
 pub(crate) const RC_NONCE: u32 = 0x08F;
 pub(crate) const RC_SIZE: u32 = 0x095;

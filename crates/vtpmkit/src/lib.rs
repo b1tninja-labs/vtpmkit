@@ -15,7 +15,8 @@
 //! trial), `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyRestart`, `PolicyGetDigest`, `FlushContext`,
 //! `CreatePrimary`, `Create`, `Load`, `ReadPublic`, `Sign` (ECC P-256, owner hierarchy), `GetRandom`, `Hash` (SHA-256 and
 //! SHA-384, with the hash-check ticket that `Sign` verifies) and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`,
-//! `Write`, `Increment`, `SetBits`, `Extend`, `Read` (ordinary, counter, bit field and extend indexes). Nothing is
+//! `Write`, `Increment`, `SetBits`, `Extend`, `Read` (ordinary, counter, bit field and extend indexes), and hash and event
+//! sequences (`HashSequenceStart`, `SequenceUpdate`, `SequenceComplete`, `EventSequenceComplete`; no HMAC). Nothing is
 //! persisted. A policy session authorizes only `Sign` with a signing key that has an `authPolicy`, and the only
 //! assertions are `PolicyAuthValue`, `PolicyPassword` and `PolicyPCR`: there is no policy
 //! on storage keys, NV indexes, PCRs or the owner. There is no parameter encryption, dictionary attack protection,
@@ -31,6 +32,7 @@ mod hash;
 mod keys;
 mod nv;
 mod pcr;
+mod sequence;
 mod session;
 mod wire;
 
