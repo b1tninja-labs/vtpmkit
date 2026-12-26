@@ -19,12 +19,14 @@ use p256::ecdsa::{Signature, SigningKey};
 use crate::codes::{
     ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_NULL, ALG_SHA256, ECC_NIST_P256, HT_PERSISTENT,
     HT_TRANSIENT, RC_ATTRIBUTES, RC_BINDING, RC_CURVE, RC_FAILURE, RC_HANDLE, RC_HASH,
-    RC_INSUFFICIENT, RC_INTEGRITY, RC_KDF, RC_KEY, RC_OBJECT_MEMORY, RC_REFERENCE_H0, RC_SCHEME,
-    RC_SIZE, RC_SYMMETRIC, RC_TICKET, RC_TYPE, RC_VALUE, RH_ENDORSEMENT, RH_NULL, RH_OWNER,
-    RH_PLATFORM, ST_CREATION, ST_HASHCHECK, TRANSIENT_FIRST, in_handle, in_parameter,
+    RC_INSUFFICIENT, RC_INTEGRITY, RC_KDF, RC_KEY, RC_MODE, RC_OBJECT_MEMORY, RC_REFERENCE_H0,
+    RC_SCHEME, RC_SEQUENCE, RC_SIZE, RC_SYMMETRIC, RC_TICKET, RC_TYPE, RC_VALUE, RH_ENDORSEMENT,
+    RH_NULL, RH_OWNER, RH_PLATFORM, ST_CREATION, ST_HASHCHECK, TRANSIENT_FIRST, in_handle,
+    in_parameter,
 };
 use crate::crypto::{DIGEST, cfb, hash, hmac, kdfa, mac, random};
 use crate::hash as hash_check;
+use crate::sequence::Sequence;
 use crate::wire::{buffer, end, push_buffer, take};
 
 /// Objects that can be loaded at once: the profile's minimum (PTP 1.05 4.1, `TPM_PT_HR_TRANSIENT_MIN`).
@@ -89,6 +91,8 @@ enum Kind {
         /// The key's public area names a scheme, so `inScheme` need not.
         schemed: bool,
     },
+    /// A hash or event sequence, which has no public area and an empty Name.
+    Sequence(Box<Sequence>),
 }
 
 /// A `TPMT_PUBLIC` that this device takes.
@@ -385,20 +389,55 @@ impl Keys {
 
     /// The entity of the loaded object that a handle names.
     pub(crate) fn entity(&self, handle: u32) -> Result<Entity, u32> {
+        self.object_entity(handle, 1)
+    }
+
+    /// The loaded object or sequence that handle `n` of a command names.
+    pub(crate) fn object_entity(&self, handle: u32, n: u32) -> Result<Entity, u32> {
         // A persistent handle names an object too, but there are none (Part 3 5.4).
         if handle.to_be_bytes()[0] == HT_PERSISTENT {
-            return Err(in_handle(RC_HANDLE, 1));
+            return Err(in_handle(RC_HANDLE, n));
         }
         if handle.to_be_bytes()[0] != HT_TRANSIENT {
-            return Err(in_handle(RC_VALUE, 1));
+            return Err(in_handle(RC_VALUE, n));
         }
-        let object = self.object(handle).ok_or(RC_REFERENCE_H0)?;
+        let object = self.object(handle).ok_or(RC_REFERENCE_H0 + n - 1)?;
+        // A policy never authorizes a sequence (Part 4 `IsAuthPolicyAvailable`).
+        let sequence = matches!(object.kind, Kind::Sequence(_));
         Ok(Entity {
             name: object.name.clone(),
             auth: object.auth.clone(),
-            policy: Some(object.policy.clone()),
+            policy: (!sequence).then(|| object.policy.clone()),
             user_with_auth: object.user_with_auth,
         })
+    }
+
+    /// Puts a new sequence in a slot and returns its handle.
+    pub(crate) fn start_sequence(&mut self, auth: &[u8], sequence: Sequence) -> Result<u32, u32> {
+        self.load_into_slot(Object {
+            public: Vec::new(),
+            name: Vec::new(),
+            qualified_name: Vec::new(),
+            auth: auth.to_vec(),
+            policy: Vec::new(),
+            user_with_auth: true,
+            kind: Kind::Sequence(Box::new(sequence)),
+        })
+    }
+
+    /// The sequence that handle `n` of a command names.
+    pub(crate) fn sequence(&mut self, handle: u32, n: u32) -> Result<&mut Sequence, u32> {
+        let slot = handle
+            .checked_sub(TRANSIENT_FIRST)
+            .and_then(|i| usize::try_from(i).ok());
+        let object = slot
+            .and_then(|i| self.slots.get_mut(i))
+            .and_then(Option::as_mut)
+            .ok_or(RC_REFERENCE_H0 + n - 1)?;
+        match &mut object.kind {
+            Kind::Sequence(sequence) => Ok(sequence),
+            _ => Err(in_handle(RC_MODE, n)),
+        }
     }
 
     /// The handles of the loaded objects.
@@ -604,6 +643,9 @@ impl Keys {
         self.entity(handle)?;
         end(from)?;
         let object = self.object(handle).ok_or(RC_REFERENCE_H0)?;
+        if matches!(object.kind, Kind::Sequence(_)) {
+            return Err(RC_SEQUENCE);
+        }
         let mut out = Vec::new();
         push_buffer(&mut out, &object.public);
         push_buffer(&mut out, &object.name);
@@ -658,7 +700,15 @@ impl Keys {
     /// `TPM2_Clear` (Part 3 24.6): every object goes, all being in the storage hierarchy, with that hierarchy's seed and
     /// proof and the endorsement proof. New ones are made on first use. The platform proof stays.
     pub(crate) fn clear(&mut self) {
-        self.flush_all();
+        // Every object here is in the owner hierarchy. A sequence is in none and stays (Part 3 24.6).
+        for slot in &mut self.slots {
+            if slot
+                .as_ref()
+                .is_some_and(|object| !matches!(object.kind, Kind::Sequence(_)))
+            {
+                *slot = None;
+            }
+        }
         self.owner = None;
         self.endorsement_proof = None;
     }

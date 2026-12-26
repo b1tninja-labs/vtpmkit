@@ -14,11 +14,16 @@ use crate::codes::{
     CC_POLICY_GET_DIGEST, CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART, CC_READ_PUBLIC,
     CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP,
 };
+use crate::codes::{
+    CC_EVENT_SEQUENCE_COMPLETE, CC_HASH_SEQUENCE_START, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE,
+};
 
 /// `TPMA_CC.nv`: the command may write to NV.
 const NV: u32 = 1 << 22;
 /// `TPMA_CC.extensive`: the command may flush many contexts.
 const EXTENSIVE: u32 = 1 << 23;
+/// `TPMA_CC.flushed`: a successful command flushes the transient object in its handle area.
+const FLUSHED: u32 = 1 << 24;
 /// `TPMA_CC.rHandle`: the response has a handle.
 const R_HANDLE: u32 = 1 << 28;
 
@@ -70,11 +75,13 @@ pub(crate) const COMMANDS: &[Command] = &[
     authorized(CC_NV_WRITE, NV | handles(2)),
     authorized(CC_PCR_EVENT, NV | handles(1)),
     authorized(CC_PCR_RESET, NV | handles(1)),
+    authorized(CC_SEQUENCE_COMPLETE, FLUSHED | handles(1)),
     open(CC_STARTUP, NV),
     open(CC_SHUTDOWN, NV),
     authorized(CC_NV_READ, handles(2)),
     authorized(CC_CREATE, handles(1)),
     authorized(CC_LOAD, handles(1) | R_HANDLE),
+    authorized(CC_SEQUENCE_UPDATE, handles(1)),
     authorized(CC_SIGN, handles(1)),
     open(CC_FLUSH_CONTEXT, 0),
     open(CC_NV_READ_PUBLIC, handles(1)),
@@ -88,6 +95,8 @@ pub(crate) const COMMANDS: &[Command] = &[
     open(CC_POLICY_PCR, handles(1)),
     open(CC_POLICY_RESTART, handles(1)),
     authorized(CC_PCR_EXTEND, NV | handles(1)),
+    authorized(CC_EVENT_SEQUENCE_COMPLETE, NV | FLUSHED | handles(2)),
+    open(CC_HASH_SEQUENCE_START, R_HANDLE),
     open(CC_POLICY_GET_DIGEST, handles(1)),
     open(CC_POLICY_PASSWORD, handles(1)),
 ];

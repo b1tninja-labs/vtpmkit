@@ -15,7 +15,7 @@ use vtpmkit::Device;
 const OWNER: u32 = 0x4000_0001;
 
 /// Every command the device implements, as `TPM_CAP_COMMANDS` names it. A new command needs its `TPMA_CC` here.
-const COMMANDS: [u32; 32] = [
+const COMMANDS: [u32; 36] = [
     0x0440_0122, // NV_UndefineSpace
     0x02C0_0126, // Clear
     0x0240_0127, // ClearControl
@@ -28,11 +28,13 @@ const COMMANDS: [u32; 32] = [
     0x0440_0137, // NV_Write
     0x0240_013C, // PCR_Event
     0x0240_013D, // PCR_Reset
+    0x0300_013E, // SequenceComplete
     0x0040_0144, // Startup
     0x0040_0145, // Shutdown
     0x0400_014E, // NV_Read
     0x0200_0153, // Create
     0x1200_0157, // Load
+    0x0200_015C, // SequenceUpdate
     0x0200_015D, // Sign
     0x0000_0165, // FlushContext
     0x0200_0169, // NV_ReadPublic
@@ -46,6 +48,8 @@ const COMMANDS: [u32; 32] = [
     0x0200_017F, // PolicyPCR
     0x0200_0180, // PolicyRestart
     0x0240_0182, // PCR_Extend
+    0x0540_0185, // EventSequenceComplete
+    0x1000_0186, // HashSequenceStart
     0x0200_0189, // PolicyGetDigest
     0x0200_018C, // PolicyPassword
 ];
@@ -153,14 +157,14 @@ fn the_commands_are_listed_with_their_attributes() {
     let mut device = started();
     assert_eq!(commands(&mut device, 0, 1000), (false, COMMANDS.to_vec()));
     // From a command code, or the next one above it.
-    for first in [0x144, 0x13E] {
+    for first in [0x144, 0x13F] {
         assert_eq!(
             commands(&mut device, first, 2),
-            (true, COMMANDS[12..14].to_vec()),
+            (true, COMMANDS[13..15].to_vec()),
             "{first:#x}"
         );
     }
-    assert_eq!(commands(&mut device, 0x18C, 1), (false, vec![COMMANDS[31]]));
+    assert_eq!(commands(&mut device, 0x18C, 1), (false, vec![COMMANDS[35]]));
     assert_eq!(commands(&mut device, 0x18D, 9), (false, Vec::new()));
     assert_eq!(commands(&mut device, 0, 0), (true, Vec::new()));
 }

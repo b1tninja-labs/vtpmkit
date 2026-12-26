@@ -22,9 +22,9 @@ use hmac::Mac;
 
 use crate::codes::{
     ALG_NULL, ALG_SHA256, CC_POLICY_AUTH_VALUE, CC_POLICY_PCR, HMAC_SESSION_FIRST,
-    HT_POLICY_SESSION, HT_SESSIONS, POLICY_SESSION_FIRST, RC_ATTRIBUTES, RC_AUTH_UNAVAILABLE,
-    RC_AUTHSIZE, RC_BAD_AUTH, RC_FAILURE, RC_HANDLE, RC_HASH, RC_INSUFFICIENT, RC_NONCE,
-    RC_PCR_CHANGED, RC_POLICY_FAIL, RC_REFERENCE_H0, RC_REFERENCE_S0, RC_RESERVED_BITS,
+    HT_POLICY_SESSION, HT_SESSIONS, POLICY_SESSION_FIRST, RC_ATTRIBUTES, RC_AUTH_MISSING,
+    RC_AUTH_UNAVAILABLE, RC_AUTHSIZE, RC_BAD_AUTH, RC_FAILURE, RC_HANDLE, RC_HASH, RC_INSUFFICIENT,
+    RC_NONCE, RC_PCR_CHANGED, RC_POLICY_FAIL, RC_REFERENCE_H0, RC_REFERENCE_S0, RC_RESERVED_BITS,
     RC_SESSION_HANDLES, RC_SIZE, RC_SYMMETRIC, RC_VALUE, RH_NULL, RS_PW, SE_HMAC, SE_POLICY,
     SE_TRIAL, in_handle, in_parameter, in_session,
 };
@@ -141,9 +141,9 @@ fn sized<'a>(from: &mut &'a [u8]) -> Result<&'a [u8], u32> {
     take_slice(from, usize::from(size)).ok_or(RC_AUTHSIZE)
 }
 
-/// The authorization area of a command with one handle to authorize: `authorizationSize` and exactly one block.
-/// Audit and encryption sessions are not implemented.
-fn block<'a>(from: &mut &'a [u8]) -> Result<Block<'a>, u32> {
+/// The authorization area: `authorizationSize` and exactly one block for each of the `wanted` handles that need
+/// authorization, in their order. Audit and encryption sessions are not implemented.
+fn blocks<'a>(from: &mut &'a [u8], wanted: usize) -> Result<Vec<Block<'a>>, u32> {
     let size = take(from).map(u32::from_be_bytes).ok_or(RC_AUTHSIZE)?;
     // At least a handle, an empty nonce, the attributes and an empty value (Part 3 5.5).
     let mut area = usize::try_from(size)
@@ -151,32 +151,64 @@ fn block<'a>(from: &mut &'a [u8]) -> Result<Block<'a>, u32> {
         .filter(|n| *n >= 9)
         .and_then(|n| take_slice(from, n))
         .ok_or(RC_AUTHSIZE)?;
-    let block = Block {
-        handle: u32::from_be_bytes(take(&mut area).ok_or(RC_AUTHSIZE)?),
-        nonce: sized(&mut area)?,
-        attributes: u8::from_be_bytes(take(&mut area).ok_or(RC_AUTHSIZE)?),
-        hmac: sized(&mut area)?,
-    };
-    if area.is_empty() {
-        Ok(block)
-    } else {
+    let mut blocks: Vec<Block<'a>> = Vec::with_capacity(wanted);
+    while blocks.len() < wanted && !area.is_empty() {
+        let block = Block {
+            handle: u32::from_be_bytes(take(&mut area).ok_or(RC_AUTHSIZE)?),
+            nonce: sized(&mut area)?,
+            attributes: u8::from_be_bytes(take(&mut area).ok_or(RC_AUTHSIZE)?),
+            hmac: sized(&mut area)?,
+        };
+        // Only the password session may stand twice (Part 4 `RetrieveSessionData`).
+        if block.handle != RS_PW && blocks.iter().any(|b| b.handle == block.handle) {
+            return Err(in_session(RC_HANDLE, 2));
+        }
+        blocks.push(block);
+    }
+    if !area.is_empty() {
         Err(RC_AUTHSIZE)
+    } else if blocks.len() < wanted {
+        Err(RC_AUTH_MISSING)
+    } else {
+        Ok(blocks)
     }
 }
 
 impl Sessions {
-    /// Checks the authorization of a command on `entity`; `from` is left at the parameters.
+    /// Checks the authorization of a command on the `entities` of its handles that need it; `from` is left at the
+    /// parameters. `cpHash` takes the entities' Names one after the other.
     pub(crate) fn authorize(
         &self,
         from: &mut &[u8],
         code: u32,
+        entities: &[Entity],
+        pcr_counter: u32,
+    ) -> Result<Vec<Authorization>, u32> {
+        let blocks = blocks(from, entities.len())?;
+        let names: Vec<u8> = entities.iter().flat_map(|e| e.name.clone()).collect();
+        (1..)
+            .zip(blocks.iter().zip(entities))
+            .map(|(n, (block, entity))| {
+                self.check(block, n, code, entity, &names, from, pcr_counter)
+            })
+            .collect()
+    }
+
+    /// Checks session `n`, which authorizes `entity`.
+    #[expect(clippy::too_many_arguments)]
+    fn check(
+        &self,
+        block: &Block<'_>,
+        n: u32,
+        code: u32,
         entity: &Entity,
+        names: &[u8],
+        parameters: &[u8],
         pcr_counter: u32,
     ) -> Result<Authorization, u32> {
-        let block = block(from)?;
         // Bits 3 and 4 are reserved (Part 2 `TPMA_SESSION`).
         if block.attributes & 0x18 != 0 {
-            return Err(in_session(RC_RESERVED_BITS, 1));
+            return Err(in_session(RC_RESERVED_BITS, n));
         }
         // continueSession is the only attribute implemented; a password allows no other.
         let allowed = block.attributes & !CONTINUE == 0;
@@ -185,40 +217,40 @@ impl Sessions {
             if entity.user_with_auth {
                 Ok(entity.auth.as_slice())
             } else {
-                Err(in_session(RC_POLICY_FAIL, 1))
+                Err(in_session(RC_POLICY_FAIL, n))
             }
         };
 
         if block.handle == RS_PW {
             if !block.nonce.is_empty() {
-                return Err(in_session(RC_NONCE, 1));
+                return Err(in_session(RC_NONCE, n));
             }
             if !allowed {
-                return Err(in_session(RC_ATTRIBUTES, 1));
+                return Err(in_session(RC_ATTRIBUTES, n));
             }
             // Trailing zeros are not part of an authValue.
             if without_policy()? != trimmed(block.hmac) {
-                return Err(in_session(RC_BAD_AUTH, 1));
+                return Err(in_session(RC_BAD_AUTH, n));
             }
             return Ok(Authorization::Password);
         }
 
         let kind = block.handle.to_be_bytes()[0];
         if !HT_SESSIONS.contains(&kind) {
-            return Err(in_session(RC_HANDLE, 1));
+            return Err(in_session(RC_HANDLE, n));
         }
-        let (slot, session) = self.loaded(block.handle).ok_or(RC_REFERENCE_S0)?;
+        let (slot, session) = self.loaded(block.handle).ok_or(RC_REFERENCE_S0 + n - 1)?;
         // The handle's type has to be the session's (Part 3 5.5).
         if (kind == HT_POLICY_SESSION) != session.policy.is_some() {
-            return Err(in_session(RC_HANDLE, 1));
+            return Err(in_session(RC_HANDLE, n));
         }
         // A trial session computes a digest and authorizes nothing (Part 3 11.1).
         if session.policy.is_some_and(|p| p.trial) || !allowed {
-            return Err(in_session(RC_ATTRIBUTES, 1));
+            return Err(in_session(RC_ATTRIBUTES, n));
         }
         let nonce_tpm = session.nonce_tpm.as_slice();
         if block.nonce.len() > nonce_tpm.len() {
-            return Err(in_session(RC_NONCE, 1));
+            return Err(in_session(RC_NONCE, n));
         }
         // The password of a policy that asked for one, which stands where the HMAC would.
         let mut password = None;
@@ -228,7 +260,7 @@ impl Sessions {
                 let wanted = entity.policy.as_deref().ok_or(RC_AUTH_UNAVAILABLE)?;
                 // An empty authPolicy is no digest's equal.
                 if wanted != policy.digest {
-                    return Err(in_session(RC_POLICY_FAIL, 1));
+                    return Err(in_session(RC_POLICY_FAIL, n));
                 }
                 // After the digest, as Part 3 5.6 lists them.
                 if policy.pcr_counter.is_some_and(|was| was != pcr_counter) {
@@ -245,16 +277,16 @@ impl Sessions {
             }
         };
         if password.is_some_and(|wanted| wanted != trimmed(block.hmac)) {
-            return Err(in_session(RC_BAD_AUTH, 1));
+            return Err(in_session(RC_BAD_AUTH, n));
         }
         // An empty HMAC stands for the right one only when the key would be empty.
         let with_hmac = password.is_none() && (!block.hmac.is_empty() || !key.is_empty());
         if with_hmac {
             // cpHash, then nonceNewer, nonceOlder and the attributes.
-            let cp = hash(&[&code.to_be_bytes(), &entity.name, from]);
+            let cp = hash(&[&code.to_be_bytes(), names, parameters]);
             mac(key, &[&cp, block.nonce, nonce_tpm, &[block.attributes]])?
                 .verify_slice(block.hmac)
-                .map_err(|_| in_session(RC_BAD_AUTH, 1))?;
+                .map_err(|_| in_session(RC_BAD_AUTH, n))?;
         }
         Ok(Authorization::Hmac {
             slot,
