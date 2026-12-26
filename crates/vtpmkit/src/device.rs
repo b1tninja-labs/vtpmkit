@@ -7,7 +7,8 @@
 //! - Part 3 6.1: a failed command is answered with the no-sessions tag; an unrecognised command tag is answered with
 //!   `TPM_ST_RSP_COMMAND` and `TPM_RC_BAD_TAG`. Part 2 6.6.1 words the second case differently; this follows Part 3.
 //! - Part 3 9.3 (`TPM2_Startup`), 9.4 (`TPM2_Shutdown`), 22 (PCRs, in `pcr.rs`), 30.2 (`TPM2_GetCapability`, in
-//!   `capability.rs`), and sessions, in `session.rs`. The commands taken are the rows of `commands.rs`.
+//!   `capability.rs`), and sessions and policy commands (11.2, 23.7, 23.17 to 23.19), in `session.rs`. The commands
+//!   taken are the rows of `commands.rs`.
 //! - Part 3 12.4 (`TPM2_ReadPublic`, in `keys.rs`) and 16.1 (`TPM2_GetRandom`).
 //! - Part 2 Tables 23, 101, 113 and 119 for layouts; values are in `codes.rs`.
 //!
@@ -17,9 +18,9 @@
 //!   refused with `TPM_RC_AUTH_CONTEXT`,
 //!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
 //!   SHA-256 only, as are policy and trial sessions; there is no parameter encryption (see `session.rs`).
-//! - The only policy assertion is `TPM2_PolicyAuthValue` (no `PolicyPassword`, `PolicyPCR`, `PolicyRestart` or any
-//!   other), and only a signing key can have an `authPolicy`: storage parents, NV indexes, PCRs and the owner hierarchy
-//!   take no policy. `PolicyAuthValue` and `PolicyGetDigest` take no audit or encryption session.
+//! - The only policy assertions are `TPM2_PolicyAuthValue`, `PolicyPassword` and `PolicyPCR`, and only a signing key can
+//!   have an `authPolicy`: storage parents, NV indexes, PCRs and the owner hierarchy take no policy. No policy command
+//!   takes an audit or decrypt session.
 //! - PCR banks cannot be reallocated.
 //! - What `TPM2_Shutdown` saves is held in the `Device` and is lost with it; [`Device::tpm_init`] is the only power cycle.
 //! - `TPM2_GetCapability` answers the algorithms, handles, commands, PCR allocation and a few TPM properties; other
@@ -31,11 +32,11 @@ use crate::codes::{
     CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_HASH,
     CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_EXTEND, CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_PUBLIC,
     CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ,
-    CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_GET_DIGEST, CC_READ_PUBLIC, CC_SHUTDOWN, CC_SIGN,
-    CC_START_AUTH_SESSION, CC_STARTUP, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING,
-    RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS,
-    RC_VALUE, RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle,
-    in_parameter,
+    CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_GET_DIGEST, CC_POLICY_PASSWORD, CC_POLICY_PCR,
+    CC_POLICY_RESTART, CC_READ_PUBLIC, CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP,
+    HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG, RC_COMMAND_CODE,
+    RC_COMMAND_SIZE, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_NULL, ST_NO_SESSIONS,
+    ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle, in_parameter,
 };
 use crate::commands;
 use crate::crypto::random;
@@ -142,6 +143,9 @@ impl Device {
             CC_HASH => hash::command(&mut self.keys, rest),
             CC_POLICY_AUTH_VALUE => self.sessions.policy_auth_value(rest),
             CC_POLICY_GET_DIGEST => self.sessions.policy_get_digest(rest),
+            CC_POLICY_PASSWORD => self.sessions.policy_password(rest),
+            CC_POLICY_PCR => self.sessions.policy_pcr(rest, &self.pcrs),
+            CC_POLICY_RESTART => self.sessions.policy_restart(rest),
             CC_GET_CAPABILITY => capability::command(
                 rest,
                 &Loaded {
@@ -205,7 +209,8 @@ impl Device {
         if tag != ST_SESSIONS {
             return Err(RC_AUTH_MISSING);
         }
-        let authorization = self.sessions.authorize(&mut rest, code, &entity)?;
+        let counter = self.pcrs.update_counter();
+        let authorization = self.sessions.authorize(&mut rest, code, &entity, counter)?;
         let output = self.run_authorized(code, handle, index, rest)?;
         let session = self
             .sessions

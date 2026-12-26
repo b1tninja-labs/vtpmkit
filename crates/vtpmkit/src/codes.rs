@@ -28,6 +28,9 @@ pub(crate) const CC_GET_RANDOM: u32 = 0x0000_017B;
 pub(crate) const CC_HASH: u32 = 0x0000_017D;
 pub(crate) const CC_POLICY_AUTH_VALUE: u32 = 0x0000_016B;
 pub(crate) const CC_POLICY_GET_DIGEST: u32 = 0x0000_0189;
+pub(crate) const CC_POLICY_PCR: u32 = 0x0000_017F;
+pub(crate) const CC_POLICY_RESTART: u32 = 0x0000_0180;
+pub(crate) const CC_POLICY_PASSWORD: u32 = 0x0000_018C;
 
 pub(crate) const CC_PCR_EVENT: u32 = 0x0000_013C;
 pub(crate) const CC_PCR_RESET: u32 = 0x0000_013D;
@@ -38,6 +41,7 @@ pub(crate) const RC_BAD_TAG: u32 = 0x01E;
 // Format zero: `RC_VER1 + n`, and `RC_WARN + n` for the warnings.
 pub(crate) const RC_INITIALIZE: u32 = 0x100;
 pub(crate) const RC_FAILURE: u32 = 0x101;
+pub(crate) const RC_PCR_CHANGED: u32 = 0x128;
 pub(crate) const RC_AUTH_MISSING: u32 = 0x125;
 pub(crate) const RC_COMMAND_SIZE: u32 = 0x142;
 pub(crate) const RC_COMMAND_CODE: u32 = 0x143;
