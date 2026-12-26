@@ -14,7 +14,7 @@
 //! (unbound, unsalted, SHA-256; HMAC, policy and trial), `PolicyAuthValue`, `PolicyGetDigest`, `FlushContext`,
 //! `CreatePrimary`, `Create`, `Load`, `ReadPublic`, `Sign` (ECC P-256, owner hierarchy), `GetRandom`, `Hash` (SHA-256 and
 //! SHA-384, with the hash-check ticket that `Sign` verifies) and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`,
-//! `Write`, `Read` (ordinary indexes). Nothing is persisted. A policy session authorizes only `Sign` with a signing key
+//! `Write`, `Increment`, `SetBits`, `Extend`, `Read` (ordinary, counter, bit field and extend indexes). Nothing is persisted. A policy session authorizes only `Sign` with a signing key
 //! that has an `authPolicy`, and the only assertion is `PolicyAuthValue`: there is no other policy command and no policy
 //! on storage keys, NV indexes, PCRs or the owner. There is no parameter encryption, dictionary attack protection,
 //! attestation command or endorsement key; the platform and endorsement hierarchies have only a proof for hash-check

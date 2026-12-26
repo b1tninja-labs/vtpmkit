@@ -28,12 +28,13 @@
 
 use crate::codes::{
     CAP_TPM_PROPERTIES, CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_HASH,
-    CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE,
-    CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_GET_DIGEST,
-    CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, HT_SESSIONS, HT_TRANSIENT,
-    RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_INITIALIZE,
-    RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS,
-    SU_CLEAR, SU_STATE, in_handle, in_parameter,
+    CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_EXTEND, CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_PUBLIC,
+    CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE, CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET,
+    CC_POLICY_AUTH_VALUE, CC_POLICY_GET_DIGEST, CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION,
+    CC_STARTUP, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG,
+    RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE,
+    RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle,
+    in_parameter,
 };
 use crate::codes::{CC_GET_RANDOM, CC_READ_PUBLIC};
 use crate::crypto::random;
@@ -150,6 +151,9 @@ impl Device {
             | CC_NV_UNDEFINE_SPACE
             | CC_NV_READ_PUBLIC
             | CC_NV_WRITE
+            | CC_NV_INCREMENT
+            | CC_NV_SET_BITS
+            | CC_NV_EXTEND
             | CC_NV_READ
             | CC_READ_PUBLIC
             | CC_GET_RANDOM
@@ -207,7 +211,7 @@ impl Device {
             .ok_or(in_handle(RC_INSUFFICIENT, 1))?;
         let access = match code {
             CC_NV_UNDEFINE_SPACE => Some(Access::Undefine),
-            CC_NV_WRITE => Some(Access::Write),
+            CC_NV_WRITE | CC_NV_INCREMENT | CC_NV_SET_BITS | CC_NV_EXTEND => Some(Access::Write),
             CC_NV_READ => Some(Access::Read),
             _ => None,
         };
@@ -263,6 +267,18 @@ impl Device {
             }
             CC_NV_WRITE => {
                 self.nv.write(index, rest)?;
+                Output::default()
+            }
+            CC_NV_INCREMENT => {
+                self.nv.increment(index, rest)?;
+                Output::default()
+            }
+            CC_NV_SET_BITS => {
+                self.nv.set_bits(index, rest)?;
+                Output::default()
+            }
+            CC_NV_EXTEND => {
+                self.nv.extend(index, rest)?;
                 Output::default()
             }
             CC_NV_READ => Output {

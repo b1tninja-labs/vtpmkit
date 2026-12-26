@@ -1,8 +1,11 @@
-//! NV indexes, held in memory: `TPM2_NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write` and `Read`.
+//! NV indexes, held in memory: `TPM2_NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write`, `Increment`, `SetBits`,
+//! `Extend` and `Read`.
 //!
-//! Basis: Library Rev 01.59 Part 3 31.3, 31.4, 31.6, 31.7 and 31.13; Part 2 `TPMS_NV_PUBLIC` and `TPMA_NV`.
+//! Basis: Library Rev 01.59 Part 1 37.2, Part 3 31.1 to 31.4, 31.6 to 31.10 and 31.13; Part 2 `TPM_NT`,
+//! `TPMS_NV_PUBLIC` and `TPMA_NV`.
 //!
-//! Nothing is written anywhere: what an index holds is lost with the device (decision D5). Only ordinary indexes, under
+//! Nothing is written anywhere: what an index holds is lost with the device (decision D5). Only ordinary, counter, bit
+//! field and extend indexes, none of them orderly or cleared at startup, under
 //! owner authorization or the index's own `authValue`. There is no dictionary attack protection, so an index whose
 //! `authValue` can be used has to be `noDA`. Octets never written read as zero, which is this device's choice.
 
@@ -24,17 +27,25 @@ const BUFFER: usize = 1024;
 
 const OWNERWRITE: u32 = 1 << 1;
 const AUTHWRITE: u32 = 1 << 2;
+/// `TPM_NT`, the type of an index, and the types this device has.
+const TYPE: u32 = 0xF << 4;
+const ORDINARY: u32 = 0x0 << 4;
+const COUNTER: u32 = 0x1 << 4;
+const BITS: u32 = 0x2 << 4;
+const EXTEND: u32 = 0x4 << 4;
 const WRITEALL: u32 = 1 << 12;
 const OWNERREAD: u32 = 1 << 17;
 const AUTHREAD: u32 = 1 << 18;
 const NO_DA: u32 = 1 << 25;
 const WRITTEN: u32 = 1 << 29;
-/// What a definition may set. Everything else, the index types included, is refused.
+/// What a definition may set besides the type. Everything else is refused.
 const DEFINABLE: u32 = OWNERWRITE | AUTHWRITE | WRITEALL | OWNERREAD | AUTHREAD | NO_DA;
 
 #[derive(Default)]
 pub(crate) struct Nv {
     indexes: Vec<Index>,
+    /// The largest value any counter index has had, deleted ones included. Never lowered.
+    highest_count: u64,
 }
 
 /// Says how many indexes there are and nothing of what is in them.
@@ -66,6 +77,19 @@ impl Index {
                 .to_be_bytes(),
         );
         out
+    }
+
+    /// The value of a counter or bit field, which is 8 octets.
+    fn number(&self) -> u64 {
+        self.data
+            .first_chunk()
+            .map_or(0, |d| u64::from_be_bytes(*d))
+    }
+
+    /// The whole new value of an index that is not ordinary; `value` is as long as the data area.
+    fn set(&mut self, value: &[u8]) {
+        self.data.copy_from_slice(value);
+        self.attributes |= WRITTEN;
     }
 
     /// Changes when `WRITTEN` is first set.
@@ -169,15 +193,23 @@ impl Nv {
         if name_alg != ALG_SHA256 {
             return Err(in_parameter(RC_HASH, 2));
         }
-        let unusable = attributes & !DEFINABLE != 0
+        let kind = attributes & TYPE;
+        let unusable = attributes & !(DEFINABLE | TYPE) != 0
+            || !matches!(kind, ORDINARY | COUNTER | BITS | EXTEND)
             || attributes & (OWNERWRITE | AUTHWRITE) == 0
             || attributes & (OWNERREAD | AUTHREAD) == 0
             || (attributes & (AUTHWRITE | AUTHREAD) != 0 && attributes & NO_DA == 0);
         if unusable {
             return Err(in_parameter(RC_ATTRIBUTES, 2));
         }
+        let right = match kind {
+            ORDINARY => size <= LARGEST,
+            // The size of a digest of the nameAlg.
+            EXTEND => usize::from(size) == DIGEST,
+            _ => size == 8,
+        };
         // An index that must be written whole has to fit in one write.
-        if size > LARGEST || (attributes & WRITEALL != 0 && usize::from(size) > BUFFER) {
+        if !right || (attributes & WRITEALL != 0 && usize::from(size) > BUFFER) {
             return Err(in_parameter(RC_SIZE, 2));
         }
         if self.index(handle).is_some() {
@@ -211,6 +243,10 @@ impl Nv {
         }
         let index = self.indexes.iter_mut().find(|i| i.handle == handle);
         let index = index.ok_or(in_handle(RC_HANDLE, 2))?;
+        // The other types each have their own command.
+        if index.attributes & TYPE != ORDINARY {
+            return Err(RC_ATTRIBUTES);
+        }
         if index.attributes & WRITEALL != 0 && data.len() != index.data.len() {
             return Err(RC_NV_RANGE);
         }
@@ -222,6 +258,59 @@ impl Nv {
         area.copy_from_slice(data);
         index.attributes |= WRITTEN;
         Ok(())
+    }
+
+    /// `TPM2_NV_Increment`. The first one starts above every value any counter of this device has had, so a counter that
+    /// is undefined and defined again, under the same Name or another, cannot repeat a value (Part 3 31.2).
+    pub(crate) fn increment(&mut self, handle: u32, parameters: &[u8]) -> Result<(), u32> {
+        end(parameters)?;
+        let highest = self.highest_count;
+        let index = self.of_type(handle, COUNTER)?;
+        let from = if index.attributes & WRITTEN == 0 {
+            highest
+        } else {
+            index.number()
+        };
+        // Saturating only to have no overflow: 2^64 commands are out of reach.
+        let value = from.saturating_add(1);
+        index.set(&value.to_be_bytes());
+        self.highest_count = highest.max(value);
+        Ok(())
+    }
+
+    /// `TPM2_NV_SetBits`: the bits are `ORed` in. An index not yet written holds zeros.
+    pub(crate) fn set_bits(&mut self, handle: u32, mut parameters: &[u8]) -> Result<(), u32> {
+        let bits = take(&mut parameters).map(u64::from_be_bytes);
+        let bits = bits.ok_or(in_parameter(RC_INSUFFICIENT, 1))?;
+        end(parameters)?;
+        let index = self.of_type(handle, BITS)?;
+        let value = index.number() | bits;
+        index.set(&value.to_be_bytes());
+        Ok(())
+    }
+
+    /// `TPM2_NV_Extend`: the new value is the SHA-256 of the old one and the data. An index not yet written holds a zero
+    /// digest.
+    pub(crate) fn extend(&mut self, handle: u32, mut parameters: &[u8]) -> Result<(), u32> {
+        let data = buffer(&mut parameters).ok_or(in_parameter(RC_INSUFFICIENT, 1))?;
+        end(parameters)?;
+        if data.len() > BUFFER {
+            return Err(in_parameter(RC_SIZE, 1));
+        }
+        let index = self.of_type(handle, EXTEND)?;
+        let value = hash(&[&index.data, data]);
+        index.set(&value);
+        Ok(())
+    }
+
+    /// The index at `handle`, which has to be of this type.
+    fn of_type(&mut self, handle: u32, kind: u32) -> Result<&mut Index, u32> {
+        let index = self.indexes.iter_mut().find(|i| i.handle == handle);
+        let index = index.ok_or(in_handle(RC_HANDLE, 2))?;
+        if index.attributes & TYPE != kind {
+            return Err(in_handle(RC_ATTRIBUTES, 2));
+        }
+        Ok(index)
     }
 
     /// The response parameters of `TPM2_NV_Read`.
