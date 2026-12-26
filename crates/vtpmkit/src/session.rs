@@ -7,23 +7,30 @@
 //! owner hierarchy or a key made with no password that is empty too: the HMAC then ties an authorization to its command,
 //! parameters and nonces, proves knowledge of no secret, and may be left out (19.6.15).
 //!
-//! Policy sessions (Part 1 19.7, Part 3 23.17 and 23.19): the only assertion is `TPM2_PolicyAuthValue`, which puts the
-//! `authValue` into the HMAC key; without it the key is empty. A policy session authorizes only an entity that has a
-//! policy (here a signing key) whose `authPolicy` equals the session's digest, and after a use that keeps it loaded it
-//! is as new. A trial session authorizes nothing. No assertion sets a time, `cpHash`, command code, locality or PCR
-//! counter, so none of them is checked.
+//! Policy sessions (Part 1 19.7, Part 3 11.2, 23.7, 23.17 to 23.19): the assertions are `TPM2_PolicyAuthValue`,
+//! `TPM2_PolicyPassword` and `TPM2_PolicyPCR`. The first puts the `authValue` into the HMAC key, the second has it sent
+//! in the clear in the `hmac` field; both add the same to the digest and the later one decides. Without either the key
+//! is empty. A policy session authorizes only an entity that has a policy (here a signing key) whose `authPolicy` equals
+//! the session's digest and, after `TPM2_PolicyPCR`, only while the PCR update counter is what it was then. After a use
+//! that keeps it loaded, or `TPM2_PolicyRestart`, it is as new. A trial session authorizes nothing. No assertion sets a
+//! time, `cpHash`, command code or locality, so none of them is checked.
+//!
+//! The counter is that of `pcr.rs`: a change to PCR 16 or 21 to 23 does not advance it, so a session outlives one even
+//! when its policy covers that PCR (Part 1 17.9, PTP 1.05 Table 6).
 
 use hmac::Mac;
 
 use crate::codes::{
-    ALG_NULL, ALG_SHA256, CC_POLICY_AUTH_VALUE, HMAC_SESSION_FIRST, HT_POLICY_SESSION, HT_SESSIONS,
-    POLICY_SESSION_FIRST, RC_ATTRIBUTES, RC_AUTH_UNAVAILABLE, RC_AUTHSIZE, RC_BAD_AUTH, RC_FAILURE,
-    RC_HANDLE, RC_HASH, RC_INSUFFICIENT, RC_NONCE, RC_POLICY_FAIL, RC_REFERENCE_H0,
-    RC_REFERENCE_S0, RC_RESERVED_BITS, RC_SESSION_HANDLES, RC_SIZE, RC_SYMMETRIC, RC_VALUE,
-    RH_NULL, RS_PW, SE_HMAC, SE_POLICY, SE_TRIAL, in_handle, in_parameter, in_session,
+    ALG_NULL, ALG_SHA256, CC_POLICY_AUTH_VALUE, CC_POLICY_PCR, HMAC_SESSION_FIRST,
+    HT_POLICY_SESSION, HT_SESSIONS, POLICY_SESSION_FIRST, RC_ATTRIBUTES, RC_AUTH_UNAVAILABLE,
+    RC_AUTHSIZE, RC_BAD_AUTH, RC_FAILURE, RC_HANDLE, RC_HASH, RC_INSUFFICIENT, RC_NONCE,
+    RC_PCR_CHANGED, RC_POLICY_FAIL, RC_REFERENCE_H0, RC_REFERENCE_S0, RC_RESERVED_BITS,
+    RC_SESSION_HANDLES, RC_SIZE, RC_SYMMETRIC, RC_VALUE, RH_NULL, RS_PW, SE_HMAC, SE_POLICY,
+    SE_TRIAL, in_handle, in_parameter, in_session,
 };
 use crate::crypto::{DIGEST, hash, hmac, mac, random};
 use crate::keys::{Entity, trimmed};
+use crate::pcr::Pcrs;
 use crate::wire::{end, push_buffer, take, take_slice};
 
 /// Sessions that can be loaded at once: the profile's minimum (PTP 1.05 4.1, `TPM_PT_HR_LOADED_MIN`).
@@ -31,6 +38,8 @@ const SLOTS: usize = 3;
 /// The least `nonceCaller` that `TPM2_StartAuthSession` takes (Part 3 11.1).
 const LEAST_NONCE: usize = 16;
 const CONTINUE: u8 = 0x01;
+/// The longest `pcrDigest`: a `TPM2B_DIGEST` holds the largest digest implemented, SHA-384.
+const MOST_DIGEST: usize = 48;
 
 #[derive(Debug, Default)]
 pub(crate) struct Sessions {
@@ -51,8 +60,39 @@ struct Session {
 struct Policy {
     trial: bool,
     digest: [u8; DIGEST],
-    /// `isAuthValueNeeded`, set by `TPM2_PolicyAuthValue`.
-    auth_value: bool,
+    auth_value: AuthValue,
+    /// `pcrUpdateCounter` as the first `TPM2_PolicyPCR` found it. The reference code marks "not set" with zero, which
+    /// is a count that this device can have, so it is kept apart.
+    pcr_counter: Option<u32>,
+}
+
+/// How a policy wants the entity's `authValue`: `isAuthValueNeeded` and `isPasswordNeeded`, never both.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+enum AuthValue {
+    #[default]
+    Unused,
+    /// In the HMAC key.
+    Hmac,
+    /// In the clear.
+    Password,
+}
+
+impl Policy {
+    /// Makes the context that of a new session of the same type.
+    fn restart(&mut self) {
+        *self = Self {
+            trial: self.trial,
+            ..Self::default()
+        };
+    }
+
+    /// The digest extended by an assertion's command code and what follows it.
+    fn extend(&mut self, code: u32, rest: &[&[u8]]) {
+        let code = code.to_be_bytes();
+        let mut parts: Vec<&[u8]> = vec![&self.digest, &code];
+        parts.extend_from_slice(rest);
+        self.digest = hash(&parts);
+    }
 }
 
 /// An authorization that has been checked and not yet acknowledged.
@@ -120,6 +160,7 @@ impl Sessions {
         from: &mut &[u8],
         code: u32,
         entity: &Entity,
+        pcr_counter: u32,
     ) -> Result<Authorization, u32> {
         let block = block(from)?;
         // Bits 3 and 4 are reserved (Part 2 `TPMA_SESSION`).
@@ -168,6 +209,8 @@ impl Sessions {
         if block.nonce.len() > nonce_tpm.len() {
             return Err(in_session(RC_NONCE, 1));
         }
+        // The password of a policy that asked for one, which stands where the HMAC would.
+        let mut password = None;
         let key = match session.policy {
             None => without_policy()?,
             Some(policy) => {
@@ -176,15 +219,25 @@ impl Sessions {
                 if wanted != policy.digest {
                     return Err(in_session(RC_POLICY_FAIL, 1));
                 }
-                if policy.auth_value {
-                    entity.auth.as_slice()
-                } else {
-                    &[]
+                // After the digest, as Part 3 5.6 lists them.
+                if policy.pcr_counter.is_some_and(|was| was != pcr_counter) {
+                    return Err(RC_PCR_CHANGED);
+                }
+                match policy.auth_value {
+                    AuthValue::Unused => &[],
+                    AuthValue::Hmac => entity.auth.as_slice(),
+                    AuthValue::Password => {
+                        password = Some(entity.auth.as_slice());
+                        &[]
+                    }
                 }
             }
         };
+        if password.is_some_and(|wanted| wanted != trimmed(block.hmac)) {
+            return Err(in_session(RC_BAD_AUTH, 1));
+        }
         // An empty HMAC stands for the right one only when the key would be empty.
-        let with_hmac = !block.hmac.is_empty() || !key.is_empty();
+        let with_hmac = password.is_none() && (!block.hmac.is_empty() || !key.is_empty());
         if with_hmac {
             // cpHash, then nonceNewer, nonceOlder and the attributes.
             let cp = hash(&[&code.to_be_bytes(), &entity.name, from]);
@@ -242,10 +295,7 @@ impl Sessions {
                 session.nonce_tpm = next_nonce;
                 // A used policy has to be run again (Part 1 19.7).
                 if let Some(policy) = &mut session.policy {
-                    *policy = Policy {
-                        trial: policy.trial,
-                        ..Policy::default()
-                    };
+                    policy.restart();
                 }
             }
         }
@@ -261,9 +311,9 @@ impl Sessions {
             .map(|session| (slot, session))
     }
 
-    /// The policy or trial session that is the one handle of a policy command, which has no parameters.
-    fn policy(&mut self, mut command: &[u8]) -> Result<&mut Policy, u32> {
-        let handle = take(&mut command).map(u32::from_be_bytes);
+    /// The policy or trial session that is the one handle of a policy command; `command` is left at the parameters.
+    fn policy(&mut self, command: &mut &[u8]) -> Result<&mut Policy, u32> {
+        let handle = take(command).map(u32::from_be_bytes);
         let handle = handle.ok_or(in_handle(RC_INSUFFICIENT, 1))?;
         if handle.to_be_bytes()[0] != HT_POLICY_SESSION {
             return Err(in_handle(RC_VALUE, 1));
@@ -273,21 +323,71 @@ impl Sessions {
         let policy = session.and_then(|session| session.policy.as_mut());
         // An HMAC session under a policy session's handle.
         let policy = policy.ok_or(in_handle(RC_HANDLE, 1))?;
+        Ok(policy)
+    }
+
+    /// The session of a policy command that has no parameters.
+    fn policy_only(&mut self, mut command: &[u8]) -> Result<&mut Policy, u32> {
+        let policy = self.policy(&mut command)?;
         end(command)?;
         Ok(policy)
     }
 
     /// `TPM2_PolicyAuthValue` (Part 3 23.17).
     pub(crate) fn policy_auth_value(&mut self, command: &[u8]) -> Result<Vec<u8>, u32> {
-        let policy = self.policy(command)?;
-        policy.digest = hash(&[&policy.digest, &CC_POLICY_AUTH_VALUE.to_be_bytes()]);
-        policy.auth_value = true;
+        let policy = self.policy_only(command)?;
+        policy.extend(CC_POLICY_AUTH_VALUE, &[]);
+        policy.auth_value = AuthValue::Hmac;
+        Ok(Vec::new())
+    }
+
+    /// `TPM2_PolicyPassword` (Part 3 23.18): the digest is extended as by `TPM2_PolicyAuthValue`.
+    pub(crate) fn policy_password(&mut self, command: &[u8]) -> Result<Vec<u8>, u32> {
+        let policy = self.policy_only(command)?;
+        policy.extend(CC_POLICY_AUTH_VALUE, &[]);
+        policy.auth_value = AuthValue::Password;
+        Ok(Vec::new())
+    }
+
+    /// `TPM2_PolicyPCR` (Part 3 23.7 and its detailed actions).
+    pub(crate) fn policy_pcr(&mut self, mut command: &[u8], pcrs: &Pcrs) -> Result<Vec<u8>, u32> {
+        let policy = self.policy(&mut command)?;
+        let short = in_parameter(RC_INSUFFICIENT, 1);
+        let size = usize::from(take(&mut command).map(u16::from_be_bytes).ok_or(short)?);
+        if size > MOST_DIGEST {
+            return Err(in_parameter(RC_SIZE, 1));
+        }
+        let expected = take_slice(&mut command, size).ok_or(short)?;
+        // What is left is the selection. All its bits are of implemented PCRs, so it goes into the digest as it came.
+        let current = pcrs.digest(command, 2)?;
+        let digest = if policy.trial && !expected.is_empty() {
+            expected
+        } else {
+            &current
+        };
+        if !policy.trial {
+            let now = pcrs.update_counter();
+            if policy.pcr_counter.is_some_and(|was| was != now) {
+                return Err(RC_PCR_CHANGED);
+            }
+            if !expected.is_empty() && expected != current {
+                return Err(in_parameter(RC_VALUE, 1));
+            }
+            policy.pcr_counter = Some(now);
+        }
+        policy.extend(CC_POLICY_PCR, &[command, digest]);
+        Ok(Vec::new())
+    }
+
+    /// `TPM2_PolicyRestart` (Part 3 11.2): the session keeps its handle, type and `nonceTPM`.
+    pub(crate) fn policy_restart(&mut self, command: &[u8]) -> Result<Vec<u8>, u32> {
+        self.policy_only(command)?.restart();
         Ok(Vec::new())
     }
 
     /// `TPM2_PolicyGetDigest` (Part 3 23.19).
     pub(crate) fn policy_get_digest(&mut self, command: &[u8]) -> Result<Vec<u8>, u32> {
-        let policy = self.policy(command)?;
+        let policy = self.policy_only(command)?;
         let mut out = Vec::new();
         push_buffer(&mut out, &policy.digest);
         Ok(out)

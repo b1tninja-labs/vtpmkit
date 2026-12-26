@@ -1,12 +1,14 @@
-//! The first slice of policy sessions: `TPM2_PolicyAuthValue`, `TPM2_PolicyGetDigest` and `TPM2_Sign` authorized by a
-//! policy session, with `tpmkit` building the commands and `ring` verifying the signatures.
+//! Policy sessions: `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyRestart`, `PolicyGetDigest` and
+//! `TPM2_Sign` authorized by a policy session, with `tpmkit` building the commands and `ring` verifying the signatures.
 //!
-//! Expected digests and HMACs are computed here from Part 1 19.6 and 19.7 and Part 3 23.17 over `sha2`, with FIPS 198-1
-//! written out. Nothing is a result about any other TPM.
+//! Expected digests and HMACs are computed here from Part 1 17.5, 19.6 and 19.7 and Part 3 23.7, 23.17 and 23.18 over
+//! `sha2`, with FIPS 198-1 written out. Nothing is a result about any other TPM.
 
 use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use sha2::{Digest, Sha256};
-use tpmkit::constants::{CommandCode, PermanentHandle, ResponseCode, SessionType, StartupType};
+use tpmkit::constants::{
+    Alg, CommandCode, PermanentHandle, ResponseCode, SessionType, StartupType,
+};
 use tpmkit::framing::{
     AuthorizationCommand, FramingLimits, Response, SessionsTag, build_command, parse_response,
 };
@@ -366,6 +368,8 @@ fn the_policy_commands_take_only_a_policy_session() {
     let handle_1 = ResponseCode(0x18B);
     for code in [
         CommandCode::POLICY_AUTH_VALUE,
+        CommandCode::POLICY_PASSWORD,
+        CommandCode::POLICY_RESTART,
         CommandCode::POLICY_GET_DIGEST,
     ] {
         for (handle, expected) in [
@@ -625,6 +629,8 @@ fn every_truncation_and_single_octet_change_of_a_policy_command_is_answered() {
     };
     let none: &[u8] = &[];
     let sign_it = sign_parameters();
+    let both = selection(&[(Alg::SHA384, [1, 0, 2]), (Alg::SHA256, [1, 0, 0])]);
+    let pcr_it = [sized(&[7; 32]), both].concat();
     for (code, handles, sessions, parameters) in [
         (
             CommandCode::START_AUTH_SESSION,
@@ -634,6 +640,9 @@ fn every_truncation_and_single_octet_change_of_a_policy_command_is_answered() {
         ),
         (CommandCode::POLICY_AUTH_VALUE, &[session.handle], &[], none),
         (CommandCode::POLICY_GET_DIGEST, &[session.handle], &[], none),
+        (CommandCode::POLICY_PASSWORD, &[session.handle], &[], none),
+        (CommandCode::POLICY_PCR, &[session.handle], &[], &pcr_it),
+        (CommandCode::POLICY_RESTART, &[session.handle], &[], none),
         (CommandCode::SIGN, &[key.handle], &[auth], &sign_it),
     ] {
         let tag = if sessions.is_empty() {
@@ -668,4 +677,316 @@ fn every_truncation_and_single_octet_change_of_a_policy_command_is_answered() {
             }
         }
     }
+}
+
+/// A `TPML_PCR_SELECTION`.
+fn selection(banks: &[(Alg, [u8; 3])]) -> Vec<u8> {
+    let mut p = u32::try_from(banks.len()).unwrap().to_be_bytes().to_vec();
+    for (alg, bits) in banks {
+        p.extend_from_slice(&alg.0.to_be_bytes());
+        p.push(3);
+        p.extend_from_slice(bits);
+    }
+    p
+}
+
+/// PCR 0 of the SHA-256 bank.
+fn pcr_0() -> Vec<u8> {
+    selection(&[(Alg::SHA256, [1, 0, 0])])
+}
+
+/// The `digestTPM` of PCR 0 before anything has extended it.
+fn untouched() -> [u8; 32] {
+    hash(&[&[0; 32]])
+}
+
+/// `policy` extended by `TPM2_PolicyPCR` (Part 3 23.7, equation (19)).
+fn with_pcrs(policy: [u8; 32], pcrs: &[u8], digest: &[u8]) -> [u8; 32] {
+    hash(&[&policy, &0x0000_017Fu32.to_be_bytes(), pcrs, digest])
+}
+
+fn command(device: &mut Device, code: CommandCode, session: u32) -> Result<(), ResponseCode> {
+    plain(device, code, &[session], &[]).map(|p| assert_eq!(p, [] as [u8; 0]))
+}
+
+fn password_policy(device: &mut Device, session: u32) -> Result<(), ResponseCode> {
+    command(device, CommandCode::POLICY_PASSWORD, session)
+}
+
+fn restart(device: &mut Device, session: u32) -> Result<(), ResponseCode> {
+    command(device, CommandCode::POLICY_RESTART, session)
+}
+
+fn policy_pcr(
+    device: &mut Device,
+    session: u32,
+    expected: &[u8],
+    pcrs: &[u8],
+) -> Result<(), ResponseCode> {
+    let parameters = [sized(expected), pcrs.to_vec()].concat();
+    let code = CommandCode::POLICY_PCR;
+    plain(device, code, &[session], &parameters).map(|p| assert_eq!(p, [] as [u8; 0]))
+}
+
+/// Extends a PCR, or nothing with the null handle, with 32 octets of 0x11 in the SHA-256 bank.
+fn extend(device: &mut Device, pcr: u32) {
+    let parameters = [&[0, 0, 0, 1, 0, 0x0B][..], &[0x11; 32]].concat();
+    let tag = SessionsTag::Sessions;
+    let code = CommandCode::PCR_EXTEND;
+    let auth = [password(&[])];
+    exchange(device, tag, code, &[pcr], &auth, &parameters, 0).unwrap();
+}
+
+/// A key that only its policy opens: `TPM2_PolicyPCR` of PCR 0 as it is now.
+fn pcr_key(device: &mut Device) -> Key {
+    let policy = with_pcrs([0; 32], &pcr_0(), &untouched());
+    key(device, POLICY_ONLY, &policy, &[])
+}
+
+/// `TPM2_Sign` authorized by a policy session that was given `TPM2_PolicyPassword`: `value` is the `hmac` field, and the
+/// response's is empty.
+fn sign_in_clear(
+    device: &mut Device,
+    key: &Key,
+    session: &mut Session,
+    value: &[u8],
+    attributes: u8,
+) -> Result<(), ResponseCode> {
+    let auth = AuthorizationCommand {
+        session_handle: session.handle,
+        nonce: &CALLER,
+        attributes,
+        hmac: value,
+    };
+    let tag = SessionsTag::Sessions;
+    let code = CommandCode::SIGN;
+    let parameters = sign_parameters();
+    let (_, reply, block) = exchange(device, tag, code, &[key.handle], &[auth], &parameters, 0)?;
+    assert!(verifies(&key.public, &reply));
+    let mut r = Reader::new(&block);
+    let nonce_tpm = take_sized(&mut r);
+    assert_ne!(nonce_tpm, session.nonce_tpm, "nonceTPM rolls");
+    assert_eq!(r.bytes(1).unwrap(), [attributes]);
+    assert_eq!(take_sized(&mut r), [] as [u8; 0], "no response HMAC");
+    r.finish().unwrap();
+    session.nonce_tpm = nonce_tpm;
+    Ok(())
+}
+
+#[test]
+fn policy_password_extends_as_auth_value_does_and_takes_the_password_in_the_clear() {
+    let mut device = started();
+    let trial = start(&mut device, SessionType::TRIAL);
+    password_policy(&mut device, trial.handle).unwrap();
+    let once = digest(&mut device, trial.handle).unwrap();
+    assert_eq!(once, auth_value_policy());
+
+    let key = key(&mut device, POLICY_ONLY, &auth_value_policy(), b"secret\0");
+    let mut session = start(&mut device, SessionType::POLICY);
+    password_policy(&mut device, session.handle).unwrap();
+    for wrong in [&b""[..], b"secreu", &[0x5A; 32]] {
+        let refused = sign_in_clear(&mut device, &key, &mut session, wrong, CONTINUE);
+        assert_eq!(refused, Err(BAD_AUTH), "{wrong:?}");
+    }
+    // An HMAC, even the right one, is not the password.
+    let refused = sign(&mut device, &key, &mut session, Some(b"secret"), CONTINUE);
+    assert_eq!(refused, Err(BAD_AUTH));
+    // Trailing zeros are not part of it.
+    sign_in_clear(&mut device, &key, &mut session, b"secret\0\0", CONTINUE).unwrap();
+    // The use reset the session.
+    assert_eq!(digest(&mut device, session.handle).unwrap(), [0; 32]);
+}
+
+#[test]
+fn the_later_of_policy_password_and_policy_auth_value_decides() {
+    let mut device = started();
+    let twice = hash(&[&auth_value_policy(), &0x0000_016Bu32.to_be_bytes()]);
+    let key = key(&mut device, POLICY_ONLY, &twice, b"pw");
+
+    let mut session = start(&mut device, SessionType::POLICY);
+    password_policy(&mut device, session.handle).unwrap();
+    auth_value(&mut device, session.handle).unwrap();
+    let refused = sign_in_clear(&mut device, &key, &mut session, b"pw", CONTINUE);
+    assert_eq!(refused, Err(BAD_AUTH));
+    sign(&mut device, &key, &mut session, Some(b"pw"), CONTINUE).unwrap();
+
+    auth_value(&mut device, session.handle).unwrap();
+    password_policy(&mut device, session.handle).unwrap();
+    let refused = sign(&mut device, &key, &mut session, Some(b"pw"), CONTINUE);
+    assert_eq!(refused, Err(BAD_AUTH));
+    sign_in_clear(&mut device, &key, &mut session, b"pw", 0).unwrap();
+    let refused = sign_in_clear(&mut device, &key, &mut session, b"pw", 0);
+    assert_eq!(refused, Err(ResponseCode::REFERENCE_S0));
+}
+
+#[test]
+fn policy_pcr_digests_the_selected_pcrs_in_the_order_of_the_selections() {
+    let mut device = started();
+    extend(&mut device, 0);
+    let extended = hash(&[&[0; 32], &[0x11; 32]]);
+    // PCR 1 and 17 of the SHA-384 bank, then PCR 0 and 16 of the SHA-256 bank, then PCR 0 again.
+    let pcrs = selection(&[(Alg::SHA384, [2, 0, 2]), (Alg::SHA256, [1, 0, 1])]);
+    let values = hash(&[&[0; 48], &[0xFF; 48], &extended, &[0; 32]]);
+    let repeated = selection(&[(Alg::SHA256, [1, 0, 0]), (Alg::SHA256, [1, 0, 0])]);
+    let none = selection(&[]);
+    for (pcrs, values) in [
+        (&pcrs, values),
+        (&repeated, hash(&[&extended, &extended])),
+        (&none, hash(&[])),
+    ] {
+        for expected in [&[][..], &values] {
+            let session = start(&mut device, SessionType::POLICY);
+            policy_pcr(&mut device, session.handle, expected, pcrs).unwrap();
+            let wanted = with_pcrs([0; 32], pcrs, &values);
+            assert_eq!(digest(&mut device, session.handle).unwrap(), wanted);
+            flush(&mut device, session.handle).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_pcr_digest_that_does_not_match_changes_nothing() {
+    let mut device = started();
+    let session = start(&mut device, SessionType::POLICY);
+    let right = untouched();
+    for wrong in [&[0x5A; 32][..], &right[..31], &[0; 48]] {
+        let refused = policy_pcr(&mut device, session.handle, wrong, &pcr_0());
+        assert_eq!(refused, Err(ResponseCode(0x1C4)), "{}", wrong.len());
+    }
+    assert_eq!(digest(&mut device, session.handle).unwrap(), [0; 32]);
+    // Nor was the update counter recorded.
+    extend(&mut device, 0);
+    policy_pcr(&mut device, session.handle, &[], &pcr_0()).unwrap();
+}
+
+/// The counter is zero after a TPM Reset, so a session must not take zero for "no `PolicyPCR` yet".
+#[test]
+fn a_counted_pcr_change_stops_the_session_until_it_is_restarted() {
+    let mut device = started();
+    let key = pcr_key(&mut device);
+    let mut session = start(&mut device, SessionType::POLICY);
+    policy_pcr(&mut device, session.handle, &untouched(), &pcr_0()).unwrap();
+    let once = digest(&mut device, session.handle).unwrap();
+    // A PCR that the policy does not select.
+    extend(&mut device, 1);
+    let refused = sign(&mut device, &key, &mut session, None, CONTINUE);
+    assert_eq!(refused, Err(ResponseCode::PCR_CHANGED));
+    // A second PolicyPCR says the same, before it looks at the digest.
+    for expected in [&[][..], &[0x5A; 32]] {
+        let refused = policy_pcr(&mut device, session.handle, expected, &pcr_0());
+        assert_eq!(refused, Err(ResponseCode::PCR_CHANGED));
+    }
+    assert_eq!(digest(&mut device, session.handle).unwrap(), once);
+
+    restart(&mut device, session.handle).unwrap();
+    assert_eq!(digest(&mut device, session.handle).unwrap(), [0; 32]);
+    policy_pcr(&mut device, session.handle, &untouched(), &pcr_0()).unwrap();
+    // The handle and nonceTPM are the same as before.
+    sign(&mut device, &key, &mut session, None, CONTINUE).unwrap();
+    // The use forgot the counter as well.
+    extend(&mut device, 1);
+    policy_pcr(&mut device, session.handle, &[], &pcr_0()).unwrap();
+    sign(&mut device, &key, &mut session, None, CONTINUE).unwrap();
+}
+
+#[test]
+fn a_change_of_a_selected_pcr_is_a_new_digest_after_a_restart() {
+    let mut device = started();
+    let key = pcr_key(&mut device);
+    let mut session = start(&mut device, SessionType::POLICY);
+    policy_pcr(&mut device, session.handle, &[], &pcr_0()).unwrap();
+    extend(&mut device, 0);
+    let refused = sign(&mut device, &key, &mut session, None, CONTINUE);
+    assert_eq!(refused, Err(ResponseCode::PCR_CHANGED));
+    restart(&mut device, session.handle).unwrap();
+    let refused = policy_pcr(&mut device, session.handle, &untouched(), &pcr_0());
+    assert_eq!(refused, Err(ResponseCode(0x1C4)));
+    policy_pcr(&mut device, session.handle, &[], &pcr_0()).unwrap();
+    let refused = sign(&mut device, &key, &mut session, None, CONTINUE);
+    assert_eq!(refused, Err(POLICY_FAIL));
+    // With both wrong, the digest is what is said (Part 3 5.6 lists it first).
+    extend(&mut device, 0);
+    let refused = sign(&mut device, &key, &mut session, None, CONTINUE);
+    assert_eq!(refused, Err(POLICY_FAIL));
+}
+
+/// PCR 16 and `TPM_RH_NULL` do not advance the counter, even where the policy selects PCR 16.
+#[test]
+fn an_uncounted_change_leaves_the_session_usable() {
+    let mut device = started();
+    let pcr_16 = selection(&[(Alg::SHA256, [0, 0, 1])]);
+    let policy = with_pcrs([0; 32], &pcr_16, &untouched());
+    let key = key(&mut device, POLICY_ONLY, &policy, &[]);
+    let mut session = start(&mut device, SessionType::POLICY);
+    policy_pcr(&mut device, session.handle, &untouched(), &pcr_16).unwrap();
+    extend(&mut device, 16);
+    extend(&mut device, PermanentHandle::NULL.0);
+    sign(&mut device, &key, &mut session, None, CONTINUE).unwrap();
+}
+
+#[test]
+fn a_trial_session_takes_the_callers_pcr_digest_and_checks_nothing() {
+    let mut device = started();
+    let trial = start(&mut device, SessionType::TRIAL);
+    let other = [0x5A; 48];
+    policy_pcr(&mut device, trial.handle, &other, &pcr_0()).unwrap();
+    let once = with_pcrs([0; 32], &pcr_0(), &other);
+    assert_eq!(digest(&mut device, trial.handle).unwrap(), once);
+    extend(&mut device, 0);
+    policy_pcr(&mut device, trial.handle, &[], &pcr_0()).unwrap();
+    let now = hash(&[&hash(&[&[0; 32], &[0x11; 32]])]);
+    let twice = with_pcrs(once, &pcr_0(), &now);
+    assert_eq!(digest(&mut device, trial.handle).unwrap(), twice);
+    // A restart leaves it a trial session.
+    restart(&mut device, trial.handle).unwrap();
+    assert_eq!(digest(&mut device, trial.handle).unwrap(), [0; 32]);
+    let key = key(&mut device, POLICY_ONLY, &[0; 32], &[]);
+    let mut trial = trial;
+    let refused = sign(&mut device, &key, &mut trial, None, CONTINUE);
+    assert_eq!(refused, Err(ATTRIBUTES));
+}
+
+#[test]
+fn a_restart_forgets_the_password_requirement() {
+    let mut device = started();
+    let key = key(&mut device, POLICY_ONLY, &[0; 32], b"pw");
+    let mut session = start(&mut device, SessionType::POLICY);
+    password_policy(&mut device, session.handle).unwrap();
+    restart(&mut device, session.handle).unwrap();
+    sign(&mut device, &key, &mut session, None, CONTINUE).unwrap();
+}
+
+#[test]
+fn a_badly_formed_policy_pcr_is_refused_and_changes_nothing() {
+    let mut device = started();
+    let session = start(&mut device, SessionType::TRIAL);
+    let code = CommandCode::POLICY_PCR;
+    let good = [sized(&[]), pcr_0()].concat();
+    let with = |pcrs: &[u8]| [&[0, 0][..], pcrs].concat();
+    let bank = |alg: u8, size: u8| vec![0, 0, 0, 1, 0, alg, size, 1, 0, 0, 0];
+    for (parameters, expected, what) in [
+        (vec![0], 0x1DA, "no digest size"),
+        (vec![0, 4, 1], 0x1DA, "short digest"),
+        ([sized(&[0; 49]), pcr_0()].concat(), 0x1D5, "long digest"),
+        (with(&[0, 0, 0]), 0x2DA, "no count"),
+        (with(&[0, 0, 0, 3]), 0x2D5, "too many selections"),
+        (with(&bank(0x04, 3)), 0x2C3, "a bank that is not there"),
+        (with(&bank(0x0B, 2)), 0x2C4, "a short bit map"),
+        (with(&bank(0x0B, 4)), 0x2C4, "a long bit map"),
+        (good[..good.len() - 1].to_vec(), 0x2DA, "a cut bit map"),
+        ([&good[..], &[0]].concat(), 0x095, "an octet more"),
+    ] {
+        let refused = plain(&mut device, code, &[session.handle], &parameters);
+        assert_eq!(refused, Err(ResponseCode(expected)), "{what}");
+    }
+    assert_eq!(digest(&mut device, session.handle).unwrap(), [0; 32]);
+
+    let handle_1 = ResponseCode(0x184);
+    assert_eq!(plain(&mut device, code, &[PRIMARY], &good), Err(handle_1));
+    let unloaded = plain(&mut device, code, &[0x0300_0002], &good);
+    assert_eq!(unloaded, Err(ResponseCode::REFERENCE_H0));
+    let auth = [password(&[])];
+    let tag = SessionsTag::Sessions;
+    let audited = exchange(&mut device, tag, code, &[session.handle], &auth, &good, 0);
+    assert_eq!(audited.map(|_| ()), Err(ResponseCode(0x145)));
 }

@@ -188,25 +188,38 @@ impl Pcrs {
         self.update_counter == saved.update_counter
     }
 
-    /// `TPM2_PCR_Read`.
-    pub(crate) fn read(&self, mut parameters: &[u8]) -> Result<Vec<u8>, u32> {
-        let short = in_parameter(RC_INSUFFICIENT, 1);
-        let count = usize::try_from(u32::from_be_bytes(take(&mut parameters).ok_or(short)?));
-        let count = count
-            .ok()
-            .filter(|n| *n <= Bank::COUNT)
-            .ok_or(in_parameter(RC_SIZE, 1))?;
-        let mut asked = Vec::with_capacity(count);
-        for _ in 0..count {
-            let alg = u16::from_be_bytes(take(&mut parameters).ok_or(short)?);
-            let bank = Bank::from_alg(alg).ok_or(in_parameter(RC_HASH, 1))?;
-            let [size] = take(&mut parameters).ok_or(short)?;
-            if usize::from(size) != SELECT {
-                return Err(in_parameter(RC_VALUE, 1));
+    /// The `pcrUpdateCounter`, which `TPM2_PolicyPCR` keeps in its session.
+    pub(crate) fn update_counter(&self) -> u32 {
+        self.update_counter
+    }
+
+    /// The PCRs that one bit map selects in one bank, with their indexes, in ascending order.
+    fn selected(
+        &self,
+        bank: Bank,
+        wanted: [u8; SELECT],
+    ) -> impl Iterator<Item = (usize, &Vec<u8>)> {
+        let held = self.banks.get(bank as usize).into_iter().flatten();
+        held.enumerate()
+            .filter(move |(i, _)| wanted.get(i / 8).is_some_and(|b| b & (1 << (i % 8)) != 0))
+    }
+
+    /// The SHA-256 digest of the PCRs that a `TPML_PCR_SELECTION` selects: selection by selection, each in ascending
+    /// PCR order (Part 1 17.5). The list is parameter `n` of the command and is all that is left of it.
+    pub(crate) fn digest(&self, selection: &[u8], n: u32) -> Result<[u8; 32], u32> {
+        let mut hash = Sha256::new();
+        for (bank, wanted) in selections(selection, n)? {
+            for (_, value) in self.selected(bank, wanted) {
+                hash.update(value);
             }
-            asked.push((bank, take::<SELECT>(&mut parameters).ok_or(short)?));
         }
-        end(parameters)?;
+        Ok(hash.finalize().into())
+    }
+
+    /// `TPM2_PCR_Read`.
+    pub(crate) fn read(&self, parameters: &[u8]) -> Result<Vec<u8>, u32> {
+        let asked = selections(parameters, 1)?;
+        let count = asked.len();
 
         // Each selection in order, in ascending PCR order, until the digest list is full. Every selection is returned,
         // with the bits of what was (Part 3 22.4).
@@ -214,12 +227,10 @@ impl Pcrs {
         let mut values = Vec::new();
         for (bank, wanted) in asked {
             let mut given = [0u8; SELECT];
-            let held = self.banks.get(bank as usize).into_iter().flatten();
-            for (i, value) in held.enumerate() {
-                let bit = 1 << (i % 8);
-                if wanted.get(i / 8).is_some_and(|b| b & bit != 0) && values.len() < MOST_READ {
+            for (i, value) in self.selected(bank, wanted) {
+                if values.len() < MOST_READ {
                     if let Some(octet) = given.get_mut(i / 8) {
-                        *octet |= bit;
+                        *octet |= 1 << (i % 8);
                     }
                     values.push(value);
                 }
@@ -239,4 +250,26 @@ impl Pcrs {
         }
         Ok(out)
     }
+}
+
+/// A `TPML_PCR_SELECTION` that ends a command, as parameter `n`. Every bit is of an implemented PCR.
+fn selections(mut list: &[u8], n: u32) -> Result<Vec<(Bank, [u8; SELECT])>, u32> {
+    let short = in_parameter(RC_INSUFFICIENT, n);
+    let count = usize::try_from(u32::from_be_bytes(take(&mut list).ok_or(short)?));
+    let count = count
+        .ok()
+        .filter(|count| *count <= Bank::COUNT)
+        .ok_or(in_parameter(RC_SIZE, n))?;
+    let mut asked = Vec::with_capacity(count);
+    for _ in 0..count {
+        let alg = u16::from_be_bytes(take(&mut list).ok_or(short)?);
+        let bank = Bank::from_alg(alg).ok_or(in_parameter(RC_HASH, n))?;
+        let [size] = take(&mut list).ok_or(short)?;
+        if usize::from(size) != SELECT {
+            return Err(in_parameter(RC_VALUE, n));
+        }
+        asked.push((bank, take::<SELECT>(&mut list).ok_or(short)?));
+    }
+    end(list)?;
+    Ok(asked)
 }
