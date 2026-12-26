@@ -266,7 +266,7 @@ impl Sessions {
                 let wanted = entity.policy.as_deref().ok_or(RC_AUTH_UNAVAILABLE)?;
                 // Before the digest, as Part 3 5.6 lists them.
                 if policy.command_code.is_some_and(|bound| bound != code) {
-                    return Err(in_session(RC_POLICY_CC, 1));
+                    return Err(in_session(RC_POLICY_CC, n));
                 }
                 // An empty authPolicy is no digest's equal.
                 if wanted != policy.digest {

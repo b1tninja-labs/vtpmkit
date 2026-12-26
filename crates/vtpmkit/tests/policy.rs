@@ -1201,3 +1201,32 @@ fn a_key_under_policy_or_signs_through_either_branch_with_that_branch_s_demands(
     let refused = sign(&mut device, &key, &mut session, None, CONTINUE);
     assert_eq!(refused, Err(POLICY_CC));
 }
+
+/// `TPM_RC_POLICY_CC` names the session it is about, here the second of two.
+#[test]
+fn a_bound_command_code_is_refused_in_the_session_that_bound_it() {
+    let mut device = started();
+    let key = key(&mut device, SIGNING, &[], &[]);
+    let session = start(&mut device, SessionType::POLICY);
+    command_code(&mut device, session.handle, SIGN_CODE).unwrap();
+    let auth = [
+        password(&[]),
+        AuthorizationCommand {
+            session_handle: session.handle,
+            nonce: &CALLER,
+            attributes: CONTINUE,
+            hmac: &[],
+        },
+    ];
+    // TPM2_EventSequenceComplete on the null PCR, with the key where the sequence goes.
+    let refused = exchange(
+        &mut device,
+        SessionsTag::Sessions,
+        CommandCode::EVENT_SEQUENCE_COMPLETE,
+        &[0x4000_0007, key.handle],
+        &auth,
+        &sized(&[]),
+        0,
+    );
+    assert_eq!(refused.err(), Some(ResponseCode(0xAA4)));
+}
