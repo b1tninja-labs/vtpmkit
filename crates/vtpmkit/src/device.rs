@@ -7,7 +7,7 @@
 //! - Part 3 6.1: a failed command is answered with the no-sessions tag; an unrecognised command tag is answered with
 //!   `TPM_ST_RSP_COMMAND` and `TPM_RC_BAD_TAG`. Part 2 6.6.1 words the second case differently; this follows Part 3.
 //! - Part 3 9.3 (`TPM2_Startup`), 9.4 (`TPM2_Shutdown`), 22 (PCRs, in `pcr.rs`), 30.2 (`TPM2_GetCapability`, in
-//!   `capability.rs`), and sessions and policy commands (11.2, 23.7, 23.17 to 23.19), in `session.rs`. The commands
+//!   `capability.rs`), and sessions and policy commands (11.2, 23.6, 23.7, 23.11, 23.17 to 23.19), in `session.rs`. The commands
 //!   taken are the rows of `commands.rs`.
 //! - Part 3 24.6 to 24.8 (`TPM2_Clear`, `ClearControl`, `HierarchyChangeAuth`, in `hierarchy.rs`).
 //! - Part 3 17.4 to 17.7 (hash and event sequences, in `sequence.rs`; no HMAC sequences).
@@ -21,7 +21,8 @@
 //!   refused with `TPM_RC_AUTH_CONTEXT`,
 //!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
 //!   SHA-256 only, as are policy and trial sessions; there is no parameter encryption (see `session.rs`).
-//! - The only policy assertions are `TPM2_PolicyAuthValue`, `PolicyPassword` and `PolicyPCR`, and only a signing key can
+//! - The only policy assertions are `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode` and
+//!   `PolicyOR`, and only a signing key can
 //!   have an `authPolicy`: storage parents, NV indexes, PCRs and the hierarchies take no policy. No policy command
 //!   takes an audit or decrypt session.
 //! - No endorsementAuth, hierarchy policy or `TPM2_HierarchyControl`; a wrong lockoutAuth locks nothing.
@@ -33,19 +34,18 @@
 
 use crate::capability::{self, Loaded};
 use crate::codes::{
-    CC_CLEAR, CC_CLEAR_CONTROL, CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY,
-    CC_GET_RANDOM, CC_HASH, CC_HIERARCHY_CHANGE_AUTH, CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_EXTEND,
-    CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE,
-    CC_NV_WRITE, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE,
-    CC_POLICY_GET_DIGEST, CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART, CC_READ_PUBLIC,
-    CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, HT_SESSIONS, HT_TRANSIENT,
-    RC_AUTH_CONTEXT, RC_AUTH_FAIL, RC_AUTH_MISSING, RC_BAD_AUTH, RC_BAD_TAG, RC_COMMAND_CODE,
-    RC_COMMAND_SIZE, RC_DISABLED, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_LOCKOUT,
-    RH_NULL, RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR,
-    SU_STATE, in_handle, in_parameter, in_session,
-};
-use crate::codes::{
-    CC_EVENT_SEQUENCE_COMPLETE, CC_HASH_SEQUENCE_START, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE,
+    CC_CLEAR, CC_CLEAR_CONTROL, CC_CREATE, CC_CREATE_PRIMARY, CC_EVENT_SEQUENCE_COMPLETE,
+    CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_HASH, CC_HASH_SEQUENCE_START,
+    CC_HIERARCHY_CHANGE_AUTH, CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_EXTEND, CC_NV_INCREMENT,
+    CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE, CC_PCR_EVENT,
+    CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_COMMAND_CODE,
+    CC_POLICY_GET_DIGEST, CC_POLICY_OR, CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART,
+    CC_READ_PUBLIC, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN, CC_SIGN,
+    CC_START_AUTH_SESSION, CC_STARTUP, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_FAIL,
+    RC_AUTH_MISSING, RC_BAD_AUTH, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_DISABLED,
+    RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_LOCKOUT, RH_NULL, RH_OWNER,
+    RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle,
+    in_parameter, in_session,
 };
 use crate::commands;
 use crate::crypto::random;
@@ -156,7 +156,9 @@ impl Device {
             CC_HASH => hash::command(&mut self.keys, rest),
             CC_HASH_SEQUENCE_START => sequence::start(&mut self.keys, rest),
             CC_POLICY_AUTH_VALUE => self.sessions.policy_auth_value(rest),
+            CC_POLICY_COMMAND_CODE => self.sessions.policy_command_code(rest),
             CC_POLICY_GET_DIGEST => self.sessions.policy_get_digest(rest),
+            CC_POLICY_OR => self.sessions.policy_or(rest),
             CC_POLICY_PASSWORD => self.sessions.policy_password(rest),
             CC_POLICY_PCR => self.sessions.policy_pcr(rest, &self.pcrs),
             CC_POLICY_RESTART => self.sessions.policy_restart(rest),

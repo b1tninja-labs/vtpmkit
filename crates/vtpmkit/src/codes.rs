@@ -30,6 +30,8 @@ pub(crate) const CC_READ_PUBLIC: u32 = 0x0000_0173;
 pub(crate) const CC_GET_RANDOM: u32 = 0x0000_017B;
 pub(crate) const CC_HASH: u32 = 0x0000_017D;
 pub(crate) const CC_POLICY_AUTH_VALUE: u32 = 0x0000_016B;
+pub(crate) const CC_POLICY_COMMAND_CODE: u32 = 0x0000_016C;
+pub(crate) const CC_POLICY_OR: u32 = 0x0000_0171;
 pub(crate) const CC_POLICY_GET_DIGEST: u32 = 0x0000_0189;
 pub(crate) const CC_POLICY_PCR: u32 = 0x0000_017F;
 pub(crate) const CC_POLICY_RESTART: u32 = 0x0000_0180;
@@ -71,6 +73,7 @@ pub(crate) const RC_REFERENCE_S0: u32 = 0x918;
 // Format one: `RC_FMT1 + n`, which takes the modifiers below.
 pub(crate) const RC_ATTRIBUTES: u32 = 0x082;
 pub(crate) const RC_POLICY_FAIL: u32 = 0x09D;
+pub(crate) const RC_POLICY_CC: u32 = 0x0A4;
 pub(crate) const RC_RESERVED_BITS: u32 = 0xA1;
 pub(crate) const RC_HASH: u32 = 0x083;
 pub(crate) const RC_VALUE: u32 = 0x084;

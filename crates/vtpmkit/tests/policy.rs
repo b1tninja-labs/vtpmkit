@@ -1,7 +1,8 @@
-//! Policy sessions: `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyRestart`, `PolicyGetDigest` and
+//! Policy sessions: `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR`,
+//! `PolicyRestart`, `PolicyGetDigest` and
 //! `TPM2_Sign` authorized by a policy session, with `tpmkit` building the commands and `ring` verifying the signatures.
 //!
-//! Expected digests and HMACs are computed here from Part 1 17.5, 19.6 and 19.7 and Part 3 23.7, 23.17 and 23.18 over
+//! Expected digests and HMACs are computed here from Part 1 17.5, 19.6 and 19.7 and Part 3 23.6, 23.7, 23.11, 23.17 and 23.18 over
 //! `sha2`, with FIPS 198-1 written out. Nothing is a result about any other TPM.
 
 use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
@@ -643,6 +644,18 @@ fn every_truncation_and_single_octet_change_of_a_policy_command_is_answered() {
         (CommandCode::POLICY_PASSWORD, &[session.handle], &[], none),
         (CommandCode::POLICY_PCR, &[session.handle], &[], &pcr_it),
         (CommandCode::POLICY_RESTART, &[session.handle], &[], none),
+        (
+            CommandCode::POLICY_COMMAND_CODE,
+            &[session.handle],
+            &[],
+            &0x15Du32.to_be_bytes(),
+        ),
+        (
+            CommandCode::POLICY_OR,
+            &[session.handle],
+            &[],
+            &or_list(&[&[0; 32], &[1; 32]]),
+        ),
         (CommandCode::SIGN, &[key.handle], &[auth], &sign_it),
     ] {
         let tag = if sessions.is_empty() {
@@ -989,4 +1002,202 @@ fn a_badly_formed_policy_pcr_is_refused_and_changes_nothing() {
     let tag = SessionsTag::Sessions;
     let audited = exchange(&mut device, tag, code, &[session.handle], &auth, &good, 0);
     assert_eq!(audited.map(|_| ()), Err(ResponseCode(0x145)));
+}
+
+const SIGN_CODE: u32 = 0x0000_015D;
+/// A command that the device has and no session of these tests authorizes.
+const PCR_READ_CODE: u32 = 0x0000_017E;
+const VALUE_P1: ResponseCode = ResponseCode(0x1C4);
+const SIZE_P1: ResponseCode = ResponseCode(0x1D5);
+const INSUFFICIENT_P1: ResponseCode = ResponseCode(0x1DA);
+const POLICY_CC_P1: ResponseCode = ResponseCode(0x1E4);
+const POLICY_CC: ResponseCode = session_1(0x0A4);
+
+/// `policy` extended by `TPM2_PolicyCommandCode` (Part 3 23.11, equation (26)).
+fn with_code(policy: [u8; 32], code: u32) -> [u8; 32] {
+    hash(&[&policy, &0x0000_016Cu32.to_be_bytes(), &code.to_be_bytes()])
+}
+
+/// The digest after `TPM2_PolicyOR` of `list`, whatever it was before (Part 3 23.6, equation (18)).
+fn either(list: &[&[u8]]) -> [u8; 32] {
+    let start: &[u8] = &[0; 32];
+    let code = 0x0000_0171u32.to_be_bytes();
+    hash(&[&[start, &code[..]], list].concat())
+}
+
+/// A `TPML_DIGEST`.
+fn or_list(entries: &[&[u8]]) -> Vec<u8> {
+    let mut p = u32::try_from(entries.len()).unwrap().to_be_bytes().to_vec();
+    for entry in entries {
+        p.extend(sized(entry));
+    }
+    p
+}
+
+fn command_code(device: &mut Device, session: u32, code: u32) -> Result<(), ResponseCode> {
+    let parameters = code.to_be_bytes();
+    let policy_code = CommandCode::POLICY_COMMAND_CODE;
+    plain(device, policy_code, &[session], &parameters).map(|p| assert_eq!(p, [] as [u8; 0]))
+}
+
+fn policy_or(device: &mut Device, session: u32, parameters: &[u8]) -> Result<(), ResponseCode> {
+    let code = CommandCode::POLICY_OR;
+    plain(device, code, &[session], parameters).map(|p| assert_eq!(p, [] as [u8; 0]))
+}
+
+#[test]
+fn a_bound_command_code_goes_into_the_digest_and_is_not_changed() {
+    for kind in [SessionType::POLICY, SessionType::TRIAL] {
+        let mut device = started();
+        let session = start(&mut device, kind);
+        command_code(&mut device, session.handle, SIGN_CODE).unwrap();
+        let once = with_code([0; 32], SIGN_CODE);
+        assert_eq!(digest(&mut device, session.handle).unwrap(), once);
+        assert_eq!(
+            command_code(&mut device, session.handle, PCR_READ_CODE),
+            Err(VALUE_P1)
+        );
+        assert_eq!(digest(&mut device, session.handle).unwrap(), once);
+        // The same code again is taken, and extends again.
+        command_code(&mut device, session.handle, SIGN_CODE).unwrap();
+        let twice = with_code(once, SIGN_CODE);
+        assert_eq!(digest(&mut device, session.handle).unwrap(), twice);
+        // Restart forgets the code.
+        restart(&mut device, session.handle).unwrap();
+        command_code(&mut device, session.handle, PCR_READ_CODE).unwrap();
+    }
+}
+
+#[test]
+fn a_command_code_that_is_not_implemented_or_not_whole_is_refused() {
+    let mut device = started();
+    let session = start(&mut device, SessionType::POLICY);
+    // TPM2_PolicySecret, which the device does not have, and no command at all.
+    for code in [0x0000_0151, 0] {
+        let refused = command_code(&mut device, session.handle, code);
+        assert_eq!(refused, Err(POLICY_CC_P1), "{code:x}");
+    }
+    let code = CommandCode::POLICY_COMMAND_CODE;
+    let short = plain(&mut device, code, &[session.handle], &[0, 0, 1]);
+    assert_eq!(short, Err(INSUFFICIENT_P1));
+    let long = plain(&mut device, code, &[session.handle], &[0, 0, 1, 0x5D, 0]);
+    assert_eq!(long, Err(ResponseCode(0x095)));
+    let hmac_session = start(&mut device, SessionType::HMAC);
+    let refused = command_code(&mut device, hmac_session.handle, SIGN_CODE);
+    assert_eq!(refused, Err(ResponseCode(0x184)));
+    assert_eq!(digest(&mut device, session.handle).unwrap(), [0; 32]);
+}
+
+#[test]
+fn a_policy_bound_to_a_command_authorizes_that_command_only() {
+    let mut device = started();
+    let signs = key(
+        &mut device,
+        POLICY_ONLY,
+        &with_code([0; 32], SIGN_CODE),
+        &[],
+    );
+    let other = with_code([0; 32], PCR_READ_CODE);
+    let reads = key(&mut device, POLICY_ONLY, &other, &[]);
+    let mut session = start(&mut device, SessionType::POLICY);
+    command_code(&mut device, session.handle, PCR_READ_CODE).unwrap();
+    // The digest is the key's own, and the command is not the bound one.
+    let refused = sign(&mut device, &reads, &mut session, None, CONTINUE);
+    assert_eq!(refused, Err(POLICY_CC));
+    // The code is said before a digest that does not match.
+    let refused = sign(&mut device, &signs, &mut session, None, CONTINUE);
+    assert_eq!(refused, Err(POLICY_CC));
+    restart(&mut device, session.handle).unwrap();
+    command_code(&mut device, session.handle, SIGN_CODE).unwrap();
+    sign(&mut device, &signs, &mut session, None, CONTINUE).unwrap();
+    // The use forgot the code.
+    command_code(&mut device, session.handle, PCR_READ_CODE).unwrap();
+}
+
+#[test]
+fn policy_or_takes_a_digest_that_is_on_its_list_and_the_order_counts() {
+    let mut device = started();
+    let session = start(&mut device, SessionType::POLICY);
+    let other = [0x5A; 32];
+    let without: &[&[u8]] = &[&other, &other];
+    let refused = policy_or(&mut device, session.handle, &or_list(without));
+    assert_eq!(refused, Err(VALUE_P1));
+    auth_value(&mut device, session.handle).unwrap();
+    let now = auth_value_policy();
+    let refused = policy_or(&mut device, session.handle, &or_list(without));
+    assert_eq!(refused, Err(VALUE_P1));
+    assert_eq!(digest(&mut device, session.handle).unwrap(), now);
+    // An entry of another size matches nothing and is hashed all the same.
+    let list: &[&[u8]] = &[&other, b"short", &now];
+    policy_or(&mut device, session.handle, &or_list(list)).unwrap();
+    let after = digest(&mut device, session.handle).unwrap();
+    assert_eq!(after, either(list));
+    assert_ne!(after, either(&[&now, b"short", &other]));
+}
+
+#[test]
+fn a_trial_session_takes_any_list() {
+    let mut device = started();
+    let trial = start(&mut device, SessionType::TRIAL);
+    auth_value(&mut device, trial.handle).unwrap();
+    let list: &[&[u8]] = &[&[1; 32], &[2; 32]];
+    policy_or(&mut device, trial.handle, &or_list(list)).unwrap();
+    assert_eq!(digest(&mut device, trial.handle).unwrap(), either(list));
+}
+
+#[test]
+fn a_policy_or_list_of_the_wrong_shape_is_refused() {
+    let mut device = started();
+    let session = start(&mut device, SessionType::TRIAL);
+    let entry: &[u8] = &[3; 32];
+    for count in [0, 1, 9] {
+        let parameters = or_list(&vec![entry; count]);
+        let refused = policy_or(&mut device, session.handle, &parameters);
+        assert_eq!(refused, Err(SIZE_P1), "{count}");
+    }
+    let long = [4; 49];
+    let refused = policy_or(&mut device, session.handle, &or_list(&[entry, &long]));
+    assert_eq!(refused, Err(SIZE_P1));
+    let good = or_list(&[entry, entry]);
+    for length in [3, 5, good.len() - 1] {
+        let refused = policy_or(&mut device, session.handle, &good[..length]);
+        assert_eq!(refused, Err(INSUFFICIENT_P1), "{length}");
+    }
+    let more = [&good[..], &[0]].concat();
+    let refused = policy_or(&mut device, session.handle, &more);
+    assert_eq!(refused, Err(ResponseCode(0x095)));
+    assert_eq!(digest(&mut device, session.handle).unwrap(), [0; 32]);
+    // Eight entries and one of 48 octets are within bounds.
+    let widest = [4; 48];
+    policy_or(&mut device, session.handle, &or_list(&[entry, &widest])).unwrap();
+    policy_or(&mut device, session.handle, &or_list(&[entry; 8])).unwrap();
+}
+
+/// Either of two ways in, and `PolicyOR` keeps what the branch asked of the authorization.
+#[test]
+fn a_key_under_policy_or_signs_through_either_branch_with_that_branch_s_demands() {
+    let mut device = started();
+    let with_auth = auth_value_policy();
+    let bound = with_code([0; 32], SIGN_CODE);
+    let list: &[&[u8]] = &[&with_auth, &bound];
+    let key = key(&mut device, POLICY_ONLY, &either(list), b"pw");
+
+    let mut session = start(&mut device, SessionType::POLICY);
+    auth_value(&mut device, session.handle).unwrap();
+    policy_or(&mut device, session.handle, &or_list(list)).unwrap();
+    let refused = sign(&mut device, &key, &mut session, None, CONTINUE);
+    assert_eq!(refused, Err(BAD_AUTH));
+    sign(&mut device, &key, &mut session, Some(b"pw"), CONTINUE).unwrap();
+
+    command_code(&mut device, session.handle, SIGN_CODE).unwrap();
+    policy_or(&mut device, session.handle, &or_list(list)).unwrap();
+    sign(&mut device, &key, &mut session, None, CONTINUE).unwrap();
+
+    // The bound code survives the OR.
+    command_code(&mut device, session.handle, PCR_READ_CODE).unwrap();
+    let other = with_code([0; 32], PCR_READ_CODE);
+    let wrong: &[&[u8]] = &[&other, &bound];
+    policy_or(&mut device, session.handle, &or_list(wrong)).unwrap();
+    let refused = sign(&mut device, &key, &mut session, None, CONTINUE);
+    assert_eq!(refused, Err(POLICY_CC));
 }
