@@ -192,7 +192,7 @@ fn a_query_returns_one_group_and_says_when_there_is_more() {
 #[test]
 fn what_is_not_implemented_is_refused() {
     let mut wire = started();
-    let ask = query(Capability::ALGS.0, 0, 1);
+    let ask = query(Capability::ECC_CURVES.0, 0, 1);
     let code = send(&mut wire, CommandCode::GET_CAPABILITY, &ask).unwrap_err();
     assert_eq!(code.base_name(), Some("TPM_RC_VALUE"));
     let short = send(&mut wire, CommandCode::GET_CAPABILITY, &ask[..6]).unwrap_err();
@@ -204,7 +204,7 @@ fn what_is_not_implemented_is_refused() {
         }
     );
     assert_eq!(
-        send(&mut wire, CommandCode::PCR_EVENT, &[]),
+        send(&mut wire, CommandCode::CLEAR, &[]),
         Err(ResponseCode::COMMAND_CODE)
     );
     // A sessions tag, by hand: the device has no sessions yet.

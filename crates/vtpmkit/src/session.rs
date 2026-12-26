@@ -252,6 +252,17 @@ impl Sessions {
         Ok(out)
     }
 
+    /// The handles of the loaded sessions, in slot order.
+    pub(crate) fn handles(&self) -> impl Iterator<Item = u32> {
+        (0..).zip(&self.slots).filter_map(|(slot, session)| {
+            let first = match session.as_ref()?.policy {
+                Some(_) => POLICY_SESSION_FIRST,
+                None => HMAC_SESSION_FIRST,
+            };
+            Some(first + slot)
+        })
+    }
+
     /// The slot that a session handle names, whatever its type, if a session is in it.
     fn loaded(&self, handle: u32) -> Option<(usize, &Session)> {
         let slot = usize::try_from(handle & 0x00FF_FFFF).ok()?;

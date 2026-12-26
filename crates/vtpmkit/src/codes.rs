@@ -26,6 +26,7 @@ pub(crate) const CC_HASH: u32 = 0x0000_017D;
 pub(crate) const CC_POLICY_AUTH_VALUE: u32 = 0x0000_016B;
 pub(crate) const CC_POLICY_GET_DIGEST: u32 = 0x0000_0189;
 
+pub(crate) const CC_PCR_EVENT: u32 = 0x0000_013C;
 pub(crate) const CC_PCR_RESET: u32 = 0x0000_013D;
 pub(crate) const CC_SHUTDOWN: u32 = 0x0000_0145;
 
@@ -77,6 +78,10 @@ const RC_1: u32 = 0x100;
 
 pub(crate) const SU_CLEAR: u16 = 0x0000;
 pub(crate) const SU_STATE: u16 = 0x0001;
+pub(crate) const CAP_ALGS: u32 = 0x0000_0000;
+pub(crate) const CAP_HANDLES: u32 = 0x0000_0001;
+pub(crate) const CAP_COMMANDS: u32 = 0x0000_0002;
+pub(crate) const CAP_PCRS: u32 = 0x0000_0005;
 pub(crate) const CAP_TPM_PROPERTIES: u32 = 0x0000_0006;
 pub(crate) const ALG_SHA256: u16 = 0x000B;
 pub(crate) const ALG_SHA384: u16 = 0x000C;
@@ -93,7 +98,12 @@ pub(crate) const RH_OWNER: u32 = 0x4000_0001;
 pub(crate) const RH_ENDORSEMENT: u32 = 0x4000_000B;
 /// The first octets of every structure the TPM makes itself (`TPM_GENERATED`).
 pub(crate) const TPM_GENERATED_VALUE: u32 = 0xFF54_4347;
+pub(crate) const HT_PCR: u8 = 0x00;
 pub(crate) const HT_NV_INDEX: u8 = 0x01;
+/// `TPM_HT_LOADED_SESSION` and `TPM_HT_SAVED_SESSION`, which only `TPM2_GetCapability` takes.
+pub(crate) const HT_LOADED_SESSION: u8 = 0x02;
+pub(crate) const HT_SAVED_SESSION: u8 = 0x03;
+pub(crate) const HT_PERMANENT: u8 = 0x40;
 pub(crate) const HT_PERSISTENT: u8 = 0x81;
 pub(crate) const HT_TRANSIENT: u8 = 0x80;
 /// `TRANSIENT_FIRST`: the handle of the first loaded object.

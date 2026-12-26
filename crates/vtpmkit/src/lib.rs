@@ -10,7 +10,8 @@
 //! assert_eq!(response, [0x80, 0x01, 0, 0, 0, 10, 0, 0, 0, 0]);
 //! ```
 //!
-//! Implemented: `TPM2_Startup`, `Shutdown`, `GetCapability` (TPM properties), `PCR_Read`, `PCR_Extend`, `PCR_Reset`, `StartAuthSession`
+//! Implemented: `TPM2_Startup`, `Shutdown`, `GetCapability` (algorithms, handles,
+//! commands, PCRs and TPM properties), `PCR_Read`, `PCR_Extend`, `PCR_Event`, `PCR_Reset`, `StartAuthSession`
 //! (unbound, unsalted, SHA-256; HMAC, policy and trial), `PolicyAuthValue`, `PolicyGetDigest`, `FlushContext`,
 //! `CreatePrimary`, `Create`, `Load`, `ReadPublic`, `Sign` (ECC P-256, owner hierarchy), `GetRandom`, `Hash` (SHA-256 and
 //! SHA-384, with the hash-check ticket that `Sign` verifies) and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`,
@@ -20,7 +21,9 @@
 //! attestation command or endorsement key; the platform and endorsement hierarchies have only a proof for hash-check
 //! tickets.
 
+mod capability;
 mod codes;
+mod commands;
 mod crypto;
 mod device;
 mod hash;

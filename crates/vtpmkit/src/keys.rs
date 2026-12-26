@@ -414,6 +414,14 @@ impl Keys {
         })
     }
 
+    /// The handles of the loaded objects.
+    pub(crate) fn handles(&self) -> Vec<u32> {
+        (TRANSIENT_FIRST..)
+            .zip(&self.slots)
+            .filter_map(|(handle, slot)| slot.as_ref().map(|_| handle))
+            .collect()
+    }
+
     fn load_into_slot(&mut self, object: Object) -> Result<u32, u32> {
         let (handle, slot) = (TRANSIENT_FIRST..)
             .zip(self.slots.iter_mut())

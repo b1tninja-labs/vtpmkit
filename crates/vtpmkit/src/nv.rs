@@ -79,6 +79,11 @@ impl Nv {
         self.indexes.iter().find(|i| i.handle == handle)
     }
 
+    /// The handles of the defined indexes, in no particular order.
+    pub(crate) fn handles(&self) -> Vec<u32> {
+        self.indexes.iter().map(|i| i.handle).collect()
+    }
+
     /// Part 3 5.4: each handle has to be of a kind the command takes and name something. This is answered before
     /// anything about sessions.
     pub(crate) fn check_handles(

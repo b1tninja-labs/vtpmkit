@@ -1,7 +1,7 @@
-//! The PCRs: a SHA-256 and a SHA-384 bank of 24 each, `TPM2_PCR_Read`, `TPM2_PCR_Extend`, `TPM2_PCR_Reset`,
-//! and what `TPM2_Startup` restores.
+//! The PCRs: a SHA-256 and a SHA-384 bank of 24 each, `TPM2_PCR_Read`, `TPM2_PCR_Extend`, `TPM2_PCR_Event`,
+//! `TPM2_PCR_Reset` and what `TPM2_Startup` restores.
 //!
-//! Basis: Library Rev 01.59 Part 3 9.3, 9.4, 22.1, 22.2, 22.4 and 22.8, and Part 2 Tables 45, 79, 93, 109, 110 and 111;
+//! Basis: Library Rev 01.59 Part 3 9.3, 9.4, 22.1, 22.2, 22.3, 22.4 and 22.8, and Part 2 Tables 45, 79, 93, 109, 110 and 111;
 //! the count, reset values, extendable, uncounted, resettable and saved PCRs are those of PC Client PTP 1.05 4.6 and
 //! Tables 6 and 7, taken at locality 0.
 
@@ -18,6 +18,16 @@ pub(crate) const COUNT: u32 = 24;
 const SELECT: usize = 3;
 /// Most digests a `TPML_DIGEST` holds, so most PCRs one read returns (Part 2 Table 109).
 const MOST_READ: usize = 8;
+/// The most event data: what a `TPM2B_EVENT` holds (Part 2 Table 85).
+const MOST_EVENT: usize = 1024;
+
+/// The banks as a `TPML_PCR_SELECTION` lists them, every PCR selected (Part 2 Table 111).
+pub(crate) fn allocation() -> [[u8; 6]; Bank::COUNT] {
+    [Bank::Sha256, Bank::Sha384].map(|bank| {
+        let [high, low] = bank.alg().to_be_bytes();
+        [high, low, 3, 0xFF, 0xFF, 0xFF]
+    })
+}
 
 /// The banks, which PTP 1.05 4.6 requires to be these two at least.
 #[derive(Debug, Clone, Copy)]
@@ -66,12 +76,28 @@ impl Bank {
         }
     }
 
+    fn digest(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha256 => Sha256::digest(data).to_vec(),
+            Self::Sha384 => Sha384::digest(data).to_vec(),
+        }
+    }
+
     /// The values after `TPM2_Startup(CLEAR)` with no H-CRTM, at locality 0 (PTP 1.05 Table 7).
     fn initial(self) -> [Vec<u8>; COUNT as usize] {
         std::array::from_fn(|i| {
             let octet = if (17..=22).contains(&i) { 0xFF } else { 0 };
             vec![octet; self.size()]
         })
+    }
+}
+
+/// PTP 1.05 Table 6: PCR 17 to 22 are not extendable from locality 0.
+fn extendable(index: u32) -> Result<(), u32> {
+    if (17..=22).contains(&index) {
+        Err(RC_LOCALITY)
+    } else {
+        Ok(())
     }
 }
 
@@ -121,23 +147,55 @@ impl Pcrs {
         end(parameters)?;
 
         let Some(index) = pcr else { return Ok(()) };
-        // PTP 1.05 Table 6: not extendable from locality 0.
-        if (17..=22).contains(&index) {
-            return Err(RC_LOCALITY);
-        }
+        extendable(index)?;
         for (bank, digest) in digests {
-            let value = self
-                .banks
-                .get_mut(bank as usize)
-                .and_then(|b| b.get_mut(index as usize));
-            let Some(value) = value else { continue };
-            *value = bank.extend(value, digest);
-            // Once for each extend, so two digests for one bank count twice (Part 3 code, `TPM2_PCR_Extend`).
-            if counted(index) {
-                self.update_counter = self.update_counter.wrapping_add(1);
-            }
+            self.apply(index, bank, digest);
         }
         Ok(())
+    }
+
+    /// `TPM2_PCR_Event` on an authorized handle already known to be a PCR or `TPM_RH_NULL` (`None`): the digest of the
+    /// data for each bank, extended into the PCR. Returns the `TPML_DIGEST_VALUES`, with every bank for a null handle
+    /// too.
+    pub(crate) fn event(
+        &mut self,
+        pcr: Option<u32>,
+        mut parameters: &[u8],
+    ) -> Result<Vec<u8>, u32> {
+        let short = in_parameter(RC_INSUFFICIENT, 1);
+        let size = usize::from(u16::from_be_bytes(take(&mut parameters).ok_or(short)?));
+        if size > MOST_EVENT {
+            return Err(in_parameter(RC_SIZE, 1));
+        }
+        let data = take_slice(&mut parameters, size).ok_or(short)?;
+        end(parameters)?;
+        if let Some(index) = pcr {
+            extendable(index)?;
+        }
+        let mut out = length(Bank::COUNT).to_be_bytes().to_vec();
+        for bank in [Bank::Sha256, Bank::Sha384] {
+            let digest = bank.digest(data);
+            if let Some(index) = pcr {
+                self.apply(index, bank, &digest);
+            }
+            out.extend_from_slice(&bank.alg().to_be_bytes());
+            out.extend_from_slice(&digest);
+        }
+        Ok(out)
+    }
+
+    /// One digest into one bank of a PCR.
+    fn apply(&mut self, index: u32, bank: Bank, digest: &[u8]) {
+        let value = self
+            .banks
+            .get_mut(bank as usize)
+            .and_then(|b| b.get_mut(index as usize));
+        let Some(value) = value else { return };
+        *value = bank.extend(value, digest);
+        // Once for each extend, so two digests for one bank count twice (Part 3 code, `TPM2_PCR_Extend`).
+        if counted(index) {
+            self.update_counter = self.update_counter.wrapping_add(1);
+        }
     }
 
     /// `TPM2_PCR_Reset` on an authorized handle already known to be a PCR.

@@ -6,36 +6,37 @@
 //! - Part 3 5.3 (nothing but `TPM2_Startup` before startup), 5.5 (sessions tag), 5.8 (unmarshaling errors).
 //! - Part 3 6.1: a failed command is answered with the no-sessions tag; an unrecognised command tag is answered with
 //!   `TPM_ST_RSP_COMMAND` and `TPM_RC_BAD_TAG`. Part 2 6.6.1 words the second case differently; this follows Part 3.
-//! - Part 3 9.3 (`TPM2_Startup`), 9.4 (`TPM2_Shutdown`), 22 (PCRs, in `pcr.rs`), 30.2 (`TPM2_GetCapability`), and
-//!   sessions, in `session.rs`.
+//! - Part 3 9.3 (`TPM2_Startup`), 9.4 (`TPM2_Shutdown`), 22 (PCRs, in `pcr.rs`), 30.2 (`TPM2_GetCapability`, in
+//!   `capability.rs`), and sessions, in `session.rs`. The commands taken are the rows of `commands.rs`.
 //! - Part 3 12.4 (`TPM2_ReadPublic`, in `keys.rs`) and 16.1 (`TPM2_GetRandom`).
 //! - Part 2 Tables 23, 101, 113 and 119 for layouts; values are in `codes.rs`.
 //!
 //! Gaps against those clauses, all deliberate for now:
 //!
-//! - A session only authorizes (`TPM2_PCR_Extend`, the key commands of `keys.rs` and the NV commands of `nv.rs`): elsewhere a sessions tag is
+//! - A session only authorizes (`TPM2_PCR_Extend`, `PCR_Event`, `PCR_Reset`, the key commands of `keys.rs` and the NV commands of `nv.rs`): elsewhere a sessions tag is
 //!   refused with `TPM_RC_AUTH_CONTEXT`,
 //!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
 //!   SHA-256 only, as are policy and trial sessions; there is no parameter encryption (see `session.rs`).
 //! - The only policy assertion is `TPM2_PolicyAuthValue` (no `PolicyPassword`, `PolicyPCR`, `PolicyRestart` or any
 //!   other), and only a signing key can have an `authPolicy`: storage parents, NV indexes, PCRs and the owner hierarchy
 //!   take no policy. `PolicyAuthValue` and `PolicyGetDigest` take no audit or encryption session.
-//! - PCR banks cannot be reallocated, and `TPM2_PCR_Event` is not implemented.
+//! - PCR banks cannot be reallocated.
 //! - What `TPM2_Shutdown` saves is held in the `Device` and is lost with it; [`Device::tpm_init`] is the only power cycle.
-//! - `TPM2_GetCapability` answers `TPM_CAP_TPM_PROPERTIES` only, with a few properties; other categories are refused
-//!   with `TPM_RC_VALUE`.
+//! - `TPM2_GetCapability` answers the algorithms, handles, commands, PCR allocation and a few TPM properties; other
+//!   categories are refused with `TPM_RC_VALUE`.
 //! - No Failure mode, localities or self test.
 
+use crate::capability::{self, Loaded};
 use crate::codes::{
-    CAP_TPM_PROPERTIES, CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_HASH,
+    CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_HASH,
     CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE,
-    CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_GET_DIGEST,
-    CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, HT_SESSIONS, HT_TRANSIENT,
-    RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_INITIALIZE,
-    RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS,
-    SU_CLEAR, SU_STATE, in_handle, in_parameter,
+    CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE,
+    CC_POLICY_GET_DIGEST, CC_READ_PUBLIC, CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP,
+    HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG, RC_COMMAND_CODE,
+    RC_COMMAND_SIZE, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_NULL, ST_NO_SESSIONS,
+    ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle, in_parameter,
 };
-use crate::codes::{CC_GET_RANDOM, CC_READ_PUBLIC};
+use crate::commands;
 use crate::crypto::random;
 use crate::hash;
 use crate::keys::{Entity, Keys, Output};
@@ -46,24 +47,6 @@ use crate::wire::{end, length, push_buffer, take};
 
 /// Octets in a command or response header: tag, size and code.
 const HEADER_LEN: usize = 10;
-
-/// The properties of the first fixed group this device reports, in tag order (`PT_FIXED + n`, Part 2 Table 23).
-///
-/// The revision values are those of the baseline it is written against (Part 2 Table 6 with errata 1.8), which is not a
-/// claim of conformance. The manufacturer is `SIM0`, which the TCG TPM Vendor ID Registry 1.08 4.2 sets aside for
-/// simulators, with no protections implied. The vendor strings spell out that the device is virtual.
-const PROPERTIES: [(u32, u32); 10] = [
-    (0x100, 0x322E_3000),                   // FAMILY_INDICATOR, "2.0"
-    (0x101, 0),                             // LEVEL
-    (0x102, 159),                           // REVISION
-    (0x103, 32),                            // DAY_OF_YEAR
-    (0x104, 2026),                          // YEAR
-    (0x105, u32::from_be_bytes(*b"SIM0")),  // MANUFACTURER
-    (0x106, u32::from_be_bytes(*b"vtpm")),  // VENDOR_STRING_1
-    (0x107, u32::from_be_bytes(*b"kit ")),  // VENDOR_STRING_2
-    (0x108, u32::from_be_bytes(*b"virt")),  // VENDOR_STRING_3
-    (0x109, u32::from_be_bytes(*b"ual\0")), // VENDOR_STRING_4
-];
 
 /// A software TPM. It is not hardware and must never be presented as hardware.
 ///
@@ -133,51 +116,14 @@ impl Device {
         }
         // A command code that cannot be read and one that is not implemented are answered alike.
         let code = take(&mut rest).map(u32::from_be_bytes);
-        let Some(
-            code @ (CC_STARTUP
-            | CC_GET_CAPABILITY
-            | CC_PCR_READ
-            | CC_PCR_EXTEND
-            | CC_PCR_RESET
-            | CC_SHUTDOWN
-            | CC_START_AUTH_SESSION
-            | CC_FLUSH_CONTEXT
-            | CC_CREATE_PRIMARY
-            | CC_CREATE
-            | CC_LOAD
-            | CC_SIGN
-            | CC_NV_DEFINE_SPACE
-            | CC_NV_UNDEFINE_SPACE
-            | CC_NV_READ_PUBLIC
-            | CC_NV_WRITE
-            | CC_NV_READ
-            | CC_READ_PUBLIC
-            | CC_GET_RANDOM
-            | CC_HASH
-            | CC_POLICY_AUTH_VALUE
-            | CC_POLICY_GET_DIGEST),
-        ) = code
-        else {
+        let Some(row) = code.and_then(commands::find) else {
             return Err(RC_COMMAND_CODE);
         };
+        let code = row.code;
         if !self.started && code != CC_STARTUP {
             return Err(RC_INITIALIZE);
         }
-        if !matches!(
-            code,
-            CC_STARTUP
-                | CC_SHUTDOWN
-                | CC_GET_CAPABILITY
-                | CC_PCR_READ
-                | CC_START_AUTH_SESSION
-                | CC_FLUSH_CONTEXT
-                | CC_NV_READ_PUBLIC
-                | CC_READ_PUBLIC
-                | CC_GET_RANDOM
-                | CC_HASH
-                | CC_POLICY_AUTH_VALUE
-                | CC_POLICY_GET_DIGEST
-        ) {
+        if row.authorized {
             return self.authorized(tag, code, rest);
         }
         if tag == ST_SESSIONS {
@@ -195,7 +141,16 @@ impl Device {
             CC_HASH => hash::command(&mut self.keys, rest),
             CC_POLICY_AUTH_VALUE => self.sessions.policy_auth_value(rest),
             CC_POLICY_GET_DIGEST => self.sessions.policy_get_digest(rest),
-            _ => get_capability(rest),
+            CC_GET_CAPABILITY => capability::command(
+                rest,
+                &Loaded {
+                    keys: &self.keys,
+                    sessions: &self.sessions,
+                    nv: &self.nv,
+                },
+            ),
+            // A row of the table with no arm here.
+            _ => Err(RC_COMMAND_CODE),
         }
         .map(Reply::Plain)
     }
@@ -225,12 +180,14 @@ impl Device {
                 self.nv.entity(handle, index, access)?
             }
             // The Name of a PCR is its handle, and its authValue is empty (PTP 1.05 4.6).
-            (CC_PCR_EXTEND, _) if handle == RH_NULL || handle < pcr::COUNT => Entity {
-                name: handle.to_be_bytes().to_vec(),
-                auth: Vec::new(),
-                policy: None,
-                user_with_auth: true,
-            },
+            (CC_PCR_EXTEND | CC_PCR_EVENT, _) if handle == RH_NULL || handle < pcr::COUNT => {
+                Entity {
+                    name: handle.to_be_bytes().to_vec(),
+                    auth: Vec::new(),
+                    policy: None,
+                    user_with_auth: true,
+                }
+            }
             // TPM2_PCR_Reset takes no null handle.
             (CC_PCR_RESET, _) if handle < pcr::COUNT => Entity {
                 name: handle.to_be_bytes().to_vec(),
@@ -238,7 +195,7 @@ impl Device {
                 policy: None,
                 user_with_auth: true,
             },
-            (CC_PCR_EXTEND | CC_PCR_RESET, _) => return Err(in_handle(RC_VALUE, 1)),
+            (CC_PCR_EXTEND | CC_PCR_EVENT | CC_PCR_RESET, _) => return Err(in_handle(RC_VALUE, 1)),
             _ => self.keys.entity(
                 handle,
                 matches!(code, CC_CREATE_PRIMARY | CC_NV_DEFINE_SPACE),
@@ -273,11 +230,20 @@ impl Device {
                 self.pcrs.reset(handle, rest)?;
                 Output::default()
             }
-            _ => {
+            CC_PCR_EXTEND => {
                 let pcr = (handle != RH_NULL).then_some(handle);
                 self.pcrs.extend(pcr, rest)?;
                 Output::default()
             }
+            CC_PCR_EVENT => {
+                let pcr = (handle != RH_NULL).then_some(handle);
+                Output {
+                    handle: None,
+                    parameters: self.pcrs.event(pcr, rest)?,
+                }
+            }
+            // A row of the table with no arm here.
+            _ => return Err(RC_COMMAND_CODE),
         };
         let session = self
             .sessions
@@ -366,39 +332,6 @@ fn get_random(mut parameters: &[u8]) -> Result<Vec<u8>, u32> {
     let octets = random::<MAX_RANDOM>()?;
     let mut out = Vec::new();
     push_buffer(&mut out, &octets[..usize::from(wanted).min(MAX_RANDOM)]);
-    Ok(out)
-}
-
-/// `TPM2_GetCapability`: the capability, the first property wanted and how many.
-fn get_capability(mut parameters: &[u8]) -> Result<Vec<u8>, u32> {
-    let mut word = |n| {
-        take(&mut parameters)
-            .map(u32::from_be_bytes)
-            .ok_or(in_parameter(RC_INSUFFICIENT, n))
-    };
-    let (capability, first, count) = (word(1)?, word(2)?, word(3)?);
-    end(parameters)?;
-    if capability != CAP_TPM_PROPERTIES {
-        return Err(in_parameter(RC_VALUE, 1));
-    }
-
-    // A tag below the fixed group starts at it (Part 4, `TPMCapGetProperties`).
-    let first = first.max(PROPERTIES[0].0);
-    // Only the group of `first` is returned: groups are 256 tags wide (Part 3 30.2).
-    let mut found = PROPERTIES
-        .iter()
-        .filter(|(tag, _)| *tag >= first && *tag >> 8 == first >> 8);
-    let limit = usize::try_from(count).unwrap_or(usize::MAX);
-    let chosen: Vec<_> = found.by_ref().take(limit).collect();
-    let more = found.next().is_some();
-
-    let mut out = vec![u8::from(more)];
-    out.extend_from_slice(&CAP_TPM_PROPERTIES.to_be_bytes());
-    out.extend_from_slice(&length(chosen.len()).to_be_bytes());
-    for (tag, value) in chosen {
-        out.extend_from_slice(&tag.to_be_bytes());
-        out.extend_from_slice(&value.to_be_bytes());
-    }
     Ok(out)
 }
 
