@@ -15,10 +15,13 @@ use vtpmkit::Device;
 const OWNER: u32 = 0x4000_0001;
 
 /// Every command the device implements, as `TPM_CAP_COMMANDS` names it. A new command needs its `TPMA_CC` here.
-const COMMANDS: [u32; 23] = [
+const COMMANDS: [u32; 26] = [
     0x0440_0122, // NV_UndefineSpace
     0x0240_012A, // NV_DefineSpace
     0x1200_0131, // CreatePrimary
+    0x0440_0134, // NV_Increment
+    0x0440_0135, // NV_SetBits
+    0x0440_0136, // NV_Extend
     0x0440_0137, // NV_Write
     0x0240_013C, // PCR_Event
     0x0240_013D, // PCR_Reset
@@ -147,11 +150,11 @@ fn the_commands_are_listed_with_their_attributes() {
     for first in [0x144, 0x13E] {
         assert_eq!(
             commands(&mut device, first, 2),
-            (true, COMMANDS[6..8].to_vec()),
+            (true, COMMANDS[9..11].to_vec()),
             "{first:#x}"
         );
     }
-    assert_eq!(commands(&mut device, 0x189, 1), (false, vec![COMMANDS[22]]));
+    assert_eq!(commands(&mut device, 0x189, 1), (false, vec![COMMANDS[25]]));
     assert_eq!(commands(&mut device, 0x18A, 9), (false, Vec::new()));
     assert_eq!(commands(&mut device, 0, 0), (true, Vec::new()));
 }

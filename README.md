@@ -3,12 +3,13 @@
 A software TPM 2.0 device that lives in memory: command bytes in, response bytes out. It is for tests and lab work that
 need no hardware. It is not a hardware TPM, claims no conformance, and protects nothing.
 
-It implements twenty-three commands: `TPM2_Startup` and `Shutdown`; `TPM2_GetCapability` for its algorithms, handles,
+It implements twenty-six commands: `TPM2_Startup` and `Shutdown`; `TPM2_GetCapability` for its algorithms, handles,
 commands, PCR banks and a few properties; `TPM2_PCR_Read`, `PCR_Extend`, `PCR_Event` and `PCR_Reset` on SHA-256 and SHA-384 banks; unbound HMAC, policy and trial sessions
 (`TPM2_StartAuthSession`, `TPM2_FlushContext`); `TPM2_PolicyAuthValue` and `TPM2_PolicyGetDigest`;
 `TPM2_CreatePrimary`, `Create`, `Load`, `ReadPublic` and `Sign` with ECC P-256 keys under the owner hierarchy;
 `TPM2_GetRandom`; `TPM2_Hash` with SHA-256 and SHA-384, whose hash-check ticket `Sign` verifies; and
-`TPM2_NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write` and `Read`. `Device::tpm_init` stands in for a power
+`TPM2_NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write`, `Increment`, `SetBits`, `Extend` and `Read` on ordinary,
+counter, bit field and extend indexes. `Device::tpm_init` stands in for a power
 cycle, after which `Startup(STATE)` resumes what `Shutdown(STATE)` saved. Everything is lost when the device is dropped.
 There is no attestation command, endorsement key or guest transport. Policy support is a first slice: a policy session
 authorizes only `TPM2_Sign` with a signing key that has an `authPolicy`, and there is no other policy command (no

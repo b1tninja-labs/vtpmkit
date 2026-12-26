@@ -29,12 +29,13 @@
 use crate::capability::{self, Loaded};
 use crate::codes::{
     CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_HASH,
-    CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE,
-    CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE,
-    CC_POLICY_GET_DIGEST, CC_READ_PUBLIC, CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP,
-    HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG, RC_COMMAND_CODE,
-    RC_COMMAND_SIZE, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_NULL, ST_NO_SESSIONS,
-    ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle, in_parameter,
+    CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_EXTEND, CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_PUBLIC,
+    CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ,
+    CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_GET_DIGEST, CC_READ_PUBLIC, CC_SHUTDOWN, CC_SIGN,
+    CC_START_AUTH_SESSION, CC_STARTUP, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING,
+    RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS,
+    RC_VALUE, RH_NULL, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle,
+    in_parameter,
 };
 use crate::commands;
 use crate::crypto::random;
@@ -162,7 +163,7 @@ impl Device {
             .ok_or(in_handle(RC_INSUFFICIENT, 1))?;
         let access = match code {
             CC_NV_UNDEFINE_SPACE => Some(Access::Undefine),
-            CC_NV_WRITE => Some(Access::Write),
+            CC_NV_WRITE | CC_NV_INCREMENT | CC_NV_SET_BITS | CC_NV_EXTEND => Some(Access::Write),
             CC_NV_READ => Some(Access::Read),
             _ => None,
         };
@@ -205,7 +206,29 @@ impl Device {
             return Err(RC_AUTH_MISSING);
         }
         let authorization = self.sessions.authorize(&mut rest, code, &entity)?;
-        let output = match code {
+        let output = self.run_authorized(code, handle, index, rest)?;
+        let session = self
+            .sessions
+            .acknowledge(authorization, code, &output.parameters)?;
+        // The response handle, parameterSize, the parameters and the session.
+        let mut reply = output
+            .handle
+            .map_or_else(Vec::new, |h| h.to_be_bytes().to_vec());
+        reply.extend_from_slice(&length(output.parameters.len()).to_be_bytes());
+        reply.extend_from_slice(&output.parameters);
+        reply.extend_from_slice(&session);
+        Ok(Reply::Authorized(reply))
+    }
+
+    /// What an authorized command does, once its session has been accepted.
+    fn run_authorized(
+        &mut self,
+        code: u32,
+        handle: u32,
+        index: u32,
+        rest: &[u8],
+    ) -> Result<Output, u32> {
+        Ok(match code {
             CC_CREATE_PRIMARY => self.keys.create_primary(rest)?,
             CC_CREATE => self.keys.create(handle, rest)?,
             CC_LOAD => self.keys.load(handle, rest)?,
@@ -220,6 +243,18 @@ impl Device {
             }
             CC_NV_WRITE => {
                 self.nv.write(index, rest)?;
+                Output::default()
+            }
+            CC_NV_INCREMENT => {
+                self.nv.increment(index, rest)?;
+                Output::default()
+            }
+            CC_NV_SET_BITS => {
+                self.nv.set_bits(index, rest)?;
+                Output::default()
+            }
+            CC_NV_EXTEND => {
+                self.nv.extend(index, rest)?;
                 Output::default()
             }
             CC_NV_READ => Output {
@@ -244,18 +279,7 @@ impl Device {
             }
             // A row of the table with no arm here.
             _ => return Err(RC_COMMAND_CODE),
-        };
-        let session = self
-            .sessions
-            .acknowledge(authorization, code, &output.parameters)?;
-        // The response handle, parameterSize, the parameters and the session.
-        let mut reply = output
-            .handle
-            .map_or_else(Vec::new, |h| h.to_be_bytes().to_vec());
-        reply.extend_from_slice(&length(output.parameters.len()).to_be_bytes());
-        reply.extend_from_slice(&output.parameters);
-        reply.extend_from_slice(&session);
-        Ok(Reply::Authorized(reply))
+        })
     }
 
     /// `TPM2_FlushContext`: a session or a loaded object, named by a parameter.
