@@ -15,8 +15,11 @@ use vtpmkit::Device;
 const OWNER: u32 = 0x4000_0001;
 
 /// Every command the device implements, as `TPM_CAP_COMMANDS` names it. A new command needs its `TPMA_CC` here.
-const COMMANDS: [u32; 29] = [
+const COMMANDS: [u32; 32] = [
     0x0440_0122, // NV_UndefineSpace
+    0x02C0_0126, // Clear
+    0x0240_0127, // ClearControl
+    0x0240_0129, // HierarchyChangeAuth
     0x0240_012A, // NV_DefineSpace
     0x1200_0131, // CreatePrimary
     0x0440_0134, // NV_Increment
@@ -153,11 +156,11 @@ fn the_commands_are_listed_with_their_attributes() {
     for first in [0x144, 0x13E] {
         assert_eq!(
             commands(&mut device, first, 2),
-            (true, COMMANDS[9..11].to_vec()),
+            (true, COMMANDS[12..14].to_vec()),
             "{first:#x}"
         );
     }
-    assert_eq!(commands(&mut device, 0x18C, 1), (false, vec![COMMANDS[28]]));
+    assert_eq!(commands(&mut device, 0x18C, 1), (false, vec![COMMANDS[31]]));
     assert_eq!(commands(&mut device, 0x18D, 9), (false, Vec::new()));
     assert_eq!(commands(&mut device, 0, 0), (true, Vec::new()));
 }
@@ -243,6 +246,7 @@ fn the_pcr_and_permanent_handles_are_fixed() {
         0x4000_0001,
         0x4000_0007,
         0x4000_0009,
+        0x4000_000A,
         0x4000_000B,
         0x4000_000C,
     ];

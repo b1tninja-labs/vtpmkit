@@ -7,15 +7,18 @@
 //! `nv` is the attribute of the command: this device writes nothing anywhere.
 
 use crate::codes::{
-    CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_HASH,
-    CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_EXTEND, CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_PUBLIC,
-    CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ,
-    CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_GET_DIGEST, CC_POLICY_PASSWORD, CC_POLICY_PCR,
-    CC_POLICY_RESTART, CC_READ_PUBLIC, CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP,
+    CC_CLEAR, CC_CLEAR_CONTROL, CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY,
+    CC_GET_RANDOM, CC_HASH, CC_HIERARCHY_CHANGE_AUTH, CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_EXTEND,
+    CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE,
+    CC_NV_WRITE, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE,
+    CC_POLICY_GET_DIGEST, CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART, CC_READ_PUBLIC,
+    CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP,
 };
 
 /// `TPMA_CC.nv`: the command may write to NV.
 const NV: u32 = 1 << 22;
+/// `TPMA_CC.extensive`: the command may flush many contexts.
+const EXTENSIVE: u32 = 1 << 23;
 /// `TPMA_CC.rHandle`: the response has a handle.
 const R_HANDLE: u32 = 1 << 28;
 
@@ -56,6 +59,9 @@ const fn authorized(code: u32, attributes: u32) -> Command {
 /// In ascending order of command code, which is the order they are reported in.
 pub(crate) const COMMANDS: &[Command] = &[
     authorized(CC_NV_UNDEFINE_SPACE, NV | handles(2)),
+    authorized(CC_CLEAR, NV | EXTENSIVE | handles(1)),
+    authorized(CC_CLEAR_CONTROL, NV | handles(1)),
+    authorized(CC_HIERARCHY_CHANGE_AUTH, NV | handles(1)),
     authorized(CC_NV_DEFINE_SPACE, NV | handles(1)),
     authorized(CC_CREATE_PRIMARY, handles(1) | R_HANDLE),
     authorized(CC_NV_INCREMENT, NV | handles(2)),

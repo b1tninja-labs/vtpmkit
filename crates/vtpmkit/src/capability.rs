@@ -10,7 +10,7 @@ use crate::codes::{
     ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_SHA256, ALG_SHA384, CAP_ALGS, CAP_COMMANDS,
     CAP_HANDLES, CAP_PCRS, CAP_TPM_PROPERTIES, HT_LOADED_SESSION, HT_NV_INDEX, HT_PCR,
     HT_PERMANENT, HT_PERSISTENT, HT_SAVED_SESSION, HT_TRANSIENT, RC_HANDLE, RC_INSUFFICIENT,
-    RC_VALUE, RH_ENDORSEMENT, RH_NULL, RH_OWNER, RH_PLATFORM, RS_PW, in_parameter,
+    RC_VALUE, RH_ENDORSEMENT, RH_LOCKOUT, RH_NULL, RH_OWNER, RH_PLATFORM, RS_PW, in_parameter,
 };
 use crate::commands::COMMANDS;
 use crate::keys::Keys;
@@ -30,9 +30,16 @@ const ALGORITHMS: [(u16, u32); 6] = [
     (ALG_CFB, 0x202),
 ];
 
-/// The permanent handles that some command here takes, in order. The platform and endorsement hierarchies are only
-/// names for a hash-check ticket.
-const PERMANENT: [u32; 5] = [RH_OWNER, RH_NULL, RS_PW, RH_ENDORSEMENT, RH_PLATFORM];
+/// The permanent handles that some command here takes, in order. The endorsement hierarchy is only a name for a
+/// hash-check ticket.
+const PERMANENT: [u32; 6] = [
+    RH_OWNER,
+    RH_NULL,
+    RS_PW,
+    RH_LOCKOUT,
+    RH_ENDORSEMENT,
+    RH_PLATFORM,
+];
 
 /// The properties of the first fixed group this device reports, in tag order (`PT_FIXED + n`, Part 2 Table 23).
 ///

@@ -15,6 +15,7 @@ use crate::codes::{
     RC_NV_UNINITIALIZED, RC_SIZE, RC_VALUE, RH_OWNER, RH_PLATFORM, in_handle, in_parameter,
 };
 use crate::crypto::{DIGEST, hash};
+use crate::hierarchy::Hierarchies;
 use crate::keys::{Entity, trimmed};
 use crate::wire::{buffer, end, push_buffer, take};
 
@@ -38,8 +39,11 @@ const OWNERREAD: u32 = 1 << 17;
 const AUTHREAD: u32 = 1 << 18;
 const NO_DA: u32 = 1 << 25;
 const WRITTEN: u32 = 1 << 29;
+/// The platform defined the index, so `TPM2_Clear` keeps it.
+const PLATFORMCREATE: u32 = 1 << 30;
 /// What a definition may set besides the type. Everything else is refused.
-const DEFINABLE: u32 = OWNERWRITE | AUTHWRITE | WRITEALL | OWNERREAD | AUTHREAD | NO_DA;
+const DEFINABLE: u32 =
+    OWNERWRITE | AUTHWRITE | WRITEALL | OWNERREAD | AUTHREAD | NO_DA | PLATFORMCREATE;
 
 #[derive(Default)]
 pub(crate) struct Nv {
@@ -138,10 +142,11 @@ impl Nv {
         auth_handle: u32,
         handle: u32,
         access: Access,
+        hierarchies: &Hierarchies,
     ) -> Result<Entity, u32> {
         let index = self.index(handle).ok_or(in_handle(RC_HANDLE, 2))?;
         let (by_owner, by_index) = match access {
-            // The owner removes what the owner defined, whatever the index allows of its data.
+            // Who may remove an index does not depend on what it allows of its data (see `undefine`).
             Access::Undefine => (true, false),
             Access::Write => (
                 index.attributes & OWNERWRITE != 0,
@@ -152,8 +157,12 @@ impl Nv {
                 index.attributes & AUTHREAD != 0,
             ),
         };
-        let (name, auth) = if auth_handle == RH_OWNER && by_owner {
-            (auth_handle.to_be_bytes().to_vec(), Vec::new())
+        let platform_removes = auth_handle == RH_PLATFORM && matches!(access, Access::Undefine);
+        let (name, auth) = if (auth_handle == RH_OWNER && by_owner) || platform_removes {
+            (
+                auth_handle.to_be_bytes().to_vec(),
+                hierarchies.auth(auth_handle).to_vec(),
+            )
         } else if auth_handle == handle {
             // The index's authValue is not available for this (Part 3 5.6).
             if !by_index {
@@ -176,7 +185,7 @@ impl Nv {
         })
     }
 
-    pub(crate) fn define(&mut self, mut parameters: &[u8]) -> Result<(), u32> {
+    pub(crate) fn define(&mut self, by: u32, mut parameters: &[u8]) -> Result<(), u32> {
         let short = |n| in_parameter(RC_INSUFFICIENT, n);
         let auth = trimmed(buffer(&mut parameters).ok_or(short(1))?);
         if auth.len() > DIGEST {
@@ -207,6 +216,10 @@ impl Nv {
         if unusable {
             return Err(in_parameter(RC_ATTRIBUTES, 2));
         }
+        // PLATFORMCREATE says who defines the index, and has to be true (Part 3 31.3).
+        if (attributes & PLATFORMCREATE != 0) != (by == RH_PLATFORM) {
+            return Err(in_handle(RC_ATTRIBUTES, 1));
+        }
         let right = match kind {
             ORDINARY => size <= LARGEST,
             // The size of a digest of the nameAlg.
@@ -232,10 +245,20 @@ impl Nv {
         Ok(())
     }
 
-    pub(crate) fn undefine(&mut self, handle: u32, parameters: &[u8]) -> Result<(), u32> {
+    pub(crate) fn undefine(&mut self, by: u32, handle: u32, parameters: &[u8]) -> Result<(), u32> {
         end(parameters)?;
+        // The platform may remove any index, the owner only the owner's (Part 3 31.4).
+        let platforms = |i: &Index| i.attributes & PLATFORMCREATE != 0;
+        if by == RH_OWNER && self.index(handle).is_some_and(platforms) {
+            return Err(RC_NV_AUTHORIZATION);
+        }
         self.indexes.retain(|i| i.handle != handle);
         Ok(())
+    }
+
+    /// `TPM2_Clear`: the owner's indexes go. The highest count stays, so no counter repeats a value.
+    pub(crate) fn clear(&mut self) {
+        self.indexes.retain(|i| i.attributes & PLATFORMCREATE != 0);
     }
 
     pub(crate) fn write(&mut self, handle: u32, mut parameters: &[u8]) -> Result<(), u32> {

@@ -6,6 +6,9 @@ pub(crate) const ST_NO_SESSIONS: u16 = 0x8001;
 pub(crate) const ST_SESSIONS: u16 = 0x8002;
 
 pub(crate) const CC_NV_UNDEFINE_SPACE: u32 = 0x0000_0122;
+pub(crate) const CC_CLEAR: u32 = 0x0000_0126;
+pub(crate) const CC_CLEAR_CONTROL: u32 = 0x0000_0127;
+pub(crate) const CC_HIERARCHY_CHANGE_AUTH: u32 = 0x0000_0129;
 pub(crate) const CC_NV_DEFINE_SPACE: u32 = 0x0000_012A;
 pub(crate) const CC_NV_WRITE: u32 = 0x0000_0137;
 pub(crate) const CC_NV_INCREMENT: u32 = 0x0000_0134;
@@ -41,6 +44,7 @@ pub(crate) const RC_BAD_TAG: u32 = 0x01E;
 // Format zero: `RC_VER1 + n`, and `RC_WARN + n` for the warnings.
 pub(crate) const RC_INITIALIZE: u32 = 0x100;
 pub(crate) const RC_FAILURE: u32 = 0x101;
+pub(crate) const RC_DISABLED: u32 = 0x120;
 pub(crate) const RC_PCR_CHANGED: u32 = 0x128;
 pub(crate) const RC_AUTH_MISSING: u32 = 0x125;
 pub(crate) const RC_COMMAND_SIZE: u32 = 0x142;
@@ -75,6 +79,7 @@ pub(crate) const RC_TYPE: u32 = 0x08A;
 pub(crate) const RC_KEY: u32 = 0x09C;
 pub(crate) const RC_INTEGRITY: u32 = 0x09F;
 pub(crate) const RC_TICKET: u32 = 0x0A0;
+pub(crate) const RC_AUTH_FAIL: u32 = 0x08E;
 pub(crate) const RC_BAD_AUTH: u32 = 0x0A2;
 pub(crate) const RC_BINDING: u32 = 0x0A5;
 pub(crate) const RC_CURVE: u32 = 0x0A6;
@@ -102,6 +107,7 @@ pub(crate) const ST_CREATION: u16 = 0x8021;
 pub(crate) const ST_HASHCHECK: u16 = 0x8024;
 pub(crate) const RH_PLATFORM: u32 = 0x4000_000C;
 pub(crate) const RH_OWNER: u32 = 0x4000_0001;
+pub(crate) const RH_LOCKOUT: u32 = 0x4000_000A;
 pub(crate) const RH_ENDORSEMENT: u32 = 0x4000_000B;
 /// The first octets of every structure the TPM makes itself (`TPM_GENERATED`).
 pub(crate) const TPM_GENERATED_VALUE: u32 = 0xFF54_4347;

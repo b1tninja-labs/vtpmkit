@@ -198,6 +198,11 @@ impl Pcrs {
         }
     }
 
+    /// Advances the update counter with no PCR changing, as `TPM2_Clear` does (Part 3 24.6).
+    pub(crate) fn advance_counter(&mut self) {
+        self.update_counter = self.update_counter.wrapping_add(1);
+    }
+
     /// `TPM2_PCR_Reset` on an authorized handle already known to be a PCR.
     pub(crate) fn reset(&mut self, index: u32, parameters: &[u8]) -> Result<(), u32> {
         end(parameters)?;

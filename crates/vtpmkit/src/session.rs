@@ -111,6 +111,17 @@ pub(crate) enum Authorization {
     },
 }
 
+impl Authorization {
+    /// For a command that changed the `authValue` that authorized it: the response HMAC uses the new one (Part 3 24.6 and
+    /// 24.8), and is left out only if it and the command's HMAC are both empty.
+    pub(crate) fn rekey(&mut self, auth: &[u8]) {
+        if let Self::Hmac { key, with_hmac, .. } = self {
+            auth.clone_into(key);
+            *with_hmac |= !auth.is_empty();
+        }
+    }
+}
+
 /// The fields of one session block in a command.
 struct Block<'a> {
     handle: u32,

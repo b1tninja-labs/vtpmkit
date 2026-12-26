@@ -383,21 +383,8 @@ impl Keys {
         self.slots.get(slot)?.as_ref()
     }
 
-    /// The entity named by the handle that a key command authorizes: the owner hierarchy, or a loaded object.
-    pub(crate) fn entity(&self, handle: u32, hierarchy: bool) -> Result<Entity, u32> {
-        if hierarchy {
-            // The owner hierarchy only; its authValue is empty, as nothing can change it.
-            return if handle == RH_OWNER {
-                Ok(Entity {
-                    name: handle.to_be_bytes().to_vec(),
-                    auth: Vec::new(),
-                    policy: None,
-                    user_with_auth: true,
-                })
-            } else {
-                Err(in_handle(RC_VALUE, 1))
-            };
-        }
+    /// The entity of the loaded object that a handle names.
+    pub(crate) fn entity(&self, handle: u32) -> Result<Entity, u32> {
         // A persistent handle names an object too, but there are none (Part 3 5.4).
         if handle.to_be_bytes()[0] == HT_PERSISTENT {
             return Err(in_handle(RC_HANDLE, 1));
@@ -614,7 +601,7 @@ impl Keys {
             .map(u32::from_be_bytes)
             .ok_or(in_handle(RC_INSUFFICIENT, 1))?;
         // The same handles name an object here as in a command that authorizes one.
-        self.entity(handle, false)?;
+        self.entity(handle)?;
         end(from)?;
         let object = self.object(handle).ok_or(RC_REFERENCE_H0)?;
         let mut out = Vec::new();
@@ -666,6 +653,14 @@ impl Keys {
             handle: None,
             parameters: out,
         })
+    }
+
+    /// `TPM2_Clear` (Part 3 24.6): every object goes, all being in the storage hierarchy, with that hierarchy's seed and
+    /// proof and the endorsement proof. New ones are made on first use. The platform proof stays.
+    pub(crate) fn clear(&mut self) {
+        self.flush_all();
+        self.owner = None;
+        self.endorsement_proof = None;
     }
 
     /// Unloads every object, as any `TPM2_Startup` does. The hierarchy's seed and proof stay.

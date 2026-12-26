@@ -9,18 +9,20 @@
 //! - Part 3 9.3 (`TPM2_Startup`), 9.4 (`TPM2_Shutdown`), 22 (PCRs, in `pcr.rs`), 30.2 (`TPM2_GetCapability`, in
 //!   `capability.rs`), and sessions and policy commands (11.2, 23.7, 23.17 to 23.19), in `session.rs`. The commands
 //!   taken are the rows of `commands.rs`.
+//! - Part 3 24.6 to 24.8 (`TPM2_Clear`, `ClearControl`, `HierarchyChangeAuth`, in `hierarchy.rs`).
 //! - Part 3 12.4 (`TPM2_ReadPublic`, in `keys.rs`) and 16.1 (`TPM2_GetRandom`).
 //! - Part 2 Tables 23, 101, 113 and 119 for layouts; values are in `codes.rs`.
 //!
 //! Gaps against those clauses, all deliberate for now:
 //!
-//! - A session only authorizes (`TPM2_PCR_Extend`, `PCR_Event`, `PCR_Reset`, the key commands of `keys.rs` and the NV commands of `nv.rs`): elsewhere a sessions tag is
+//! - A session only authorizes (`TPM2_PCR_Extend`, `PCR_Event`, `PCR_Reset`, the key commands of `keys.rs` the NV commands of `nv.rs` and those of `hierarchy.rs`): elsewhere a sessions tag is
 //!   refused with `TPM_RC_AUTH_CONTEXT`,
 //!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
 //!   SHA-256 only, as are policy and trial sessions; there is no parameter encryption (see `session.rs`).
 //! - The only policy assertions are `TPM2_PolicyAuthValue`, `PolicyPassword` and `PolicyPCR`, and only a signing key can
-//!   have an `authPolicy`: storage parents, NV indexes, PCRs and the owner hierarchy take no policy. No policy command
+//!   have an `authPolicy`: storage parents, NV indexes, PCRs and the hierarchies take no policy. No policy command
 //!   takes an audit or decrypt session.
+//! - No endorsementAuth, hierarchy policy or `TPM2_HierarchyControl`; a wrong lockoutAuth locks nothing.
 //! - PCR banks cannot be reallocated.
 //! - What `TPM2_Shutdown` saves is held in the `Device` and is lost with it; [`Device::tpm_init`] is the only power cycle.
 //! - `TPM2_GetCapability` answers the algorithms, handles, commands, PCR allocation and a few TPM properties; other
@@ -29,18 +31,21 @@
 
 use crate::capability::{self, Loaded};
 use crate::codes::{
-    CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_HASH,
-    CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_EXTEND, CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_PUBLIC,
-    CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ,
-    CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_GET_DIGEST, CC_POLICY_PASSWORD, CC_POLICY_PCR,
-    CC_POLICY_RESTART, CC_READ_PUBLIC, CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP,
-    HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_BAD_TAG, RC_COMMAND_CODE,
-    RC_COMMAND_SIZE, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_NULL, ST_NO_SESSIONS,
-    ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle, in_parameter,
+    CC_CLEAR, CC_CLEAR_CONTROL, CC_CREATE, CC_CREATE_PRIMARY, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY,
+    CC_GET_RANDOM, CC_HASH, CC_HIERARCHY_CHANGE_AUTH, CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_EXTEND,
+    CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE,
+    CC_NV_WRITE, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE,
+    CC_POLICY_GET_DIGEST, CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART, CC_READ_PUBLIC,
+    CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, HT_SESSIONS, HT_TRANSIENT,
+    RC_AUTH_CONTEXT, RC_AUTH_FAIL, RC_AUTH_MISSING, RC_BAD_AUTH, RC_BAD_TAG, RC_COMMAND_CODE,
+    RC_COMMAND_SIZE, RC_DISABLED, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_LOCKOUT,
+    RH_NULL, RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR,
+    SU_STATE, in_handle, in_parameter, in_session,
 };
 use crate::commands;
 use crate::crypto::random;
 use crate::hash;
+use crate::hierarchy::Hierarchies;
 use crate::keys::{Entity, Keys, Output};
 use crate::nv::{Access, Nv};
 use crate::pcr::{self, Pcrs};
@@ -62,6 +67,7 @@ pub struct Device {
     sessions: Sessions,
     keys: Keys,
     nv: Nv,
+    hierarchies: Hierarchies,
     /// The PCRs as `TPM2_Shutdown(STATE)` saved them, until a change or a `TPM2_Startup` voids that.
     saved: Option<Pcrs>,
 }
@@ -79,7 +85,8 @@ impl Device {
     /// `TPM2_Startup` that follows, from any `TPM2_Shutdown` before this call: after `Shutdown(STATE)`,
     /// `Startup(STATE)` restores PCR 0 to 15 and the update counter (TPM Resume) and `Startup(CLEAR)` restores only
     /// the counter (TPM Restart); otherwise only `Startup(CLEAR)` is accepted (TPM Reset). Loaded objects and sessions
-    /// never survive. NV indexes and the owner hierarchy's seed and proof always do. Nothing is written to disk.
+    /// never survive. NV indexes, the owner hierarchy's seed and proof, ownerAuth, lockoutAuth and `TPM2_ClearControl`'s
+    /// flag always do; platformAuth only through a Resume. Nothing is written to disk.
     pub fn tpm_init(&mut self) {
         self.started = false;
     }
@@ -182,7 +189,7 @@ impl Device {
                 if tag != ST_SESSIONS {
                     return Err(RC_AUTH_MISSING);
                 }
-                self.nv.entity(handle, index, access)?
+                self.nv.entity(handle, index, access, &self.hierarchies)?
             }
             // The Name of a PCR is its handle, and its authValue is empty (PTP 1.05 4.6).
             (CC_PCR_EXTEND | CC_PCR_EVENT, _) if handle == RH_NULL || handle < pcr::COUNT => {
@@ -201,17 +208,36 @@ impl Device {
                 user_with_auth: true,
             },
             (CC_PCR_EXTEND | CC_PCR_EVENT | CC_PCR_RESET, _) => return Err(in_handle(RC_VALUE, 1)),
-            _ => self.keys.entity(
-                handle,
-                matches!(code, CC_CREATE_PRIMARY | CC_NV_DEFINE_SPACE),
-            )?,
+            (CC_CREATE_PRIMARY, _) => self.hierarchies.entity(handle, &[RH_OWNER])?,
+            (CC_NV_DEFINE_SPACE, _) => self.hierarchies.entity(handle, &[RH_OWNER, RH_PLATFORM])?,
+            (CC_HIERARCHY_CHANGE_AUTH, _) => self
+                .hierarchies
+                .entity(handle, &[RH_OWNER, RH_PLATFORM, RH_LOCKOUT])?,
+            (CC_CLEAR | CC_CLEAR_CONTROL, _) => self
+                .hierarchies
+                .entity(handle, &[RH_LOCKOUT, RH_PLATFORM])?,
+            _ => self.keys.entity(handle)?,
         };
         if tag != ST_SESSIONS {
             return Err(RC_AUTH_MISSING);
         }
         let counter = self.pcrs.update_counter();
-        let authorization = self.sessions.authorize(&mut rest, code, &entity, counter)?;
+        let mut authorization = self
+            .sessions
+            .authorize(&mut rest, code, &entity, counter)
+            // Of the values here only lockoutAuth is one that dictionary attack protection covers (Part 3 25.1), and a
+            // wrong one has a code of its own.
+            .map_err(|e| {
+                if handle == RH_LOCKOUT && e == in_session(RC_BAD_AUTH, 1) {
+                    in_session(RC_AUTH_FAIL, 1)
+                } else {
+                    e
+                }
+            })?;
         let output = self.run_authorized(code, handle, index, rest)?;
+        if matches!(code, CC_CLEAR | CC_HIERARCHY_CHANGE_AUTH) {
+            authorization.rekey(self.hierarchies.auth(handle));
+        }
         let session = self
             .sessions
             .acknowledge(authorization, code, &output.parameters)?;
@@ -239,11 +265,27 @@ impl Device {
             CC_LOAD => self.keys.load(handle, rest)?,
             CC_SIGN => self.keys.sign(handle, rest)?,
             CC_NV_DEFINE_SPACE => {
-                self.nv.define(rest)?;
+                self.nv.define(handle, rest)?;
                 Output::default()
             }
             CC_NV_UNDEFINE_SPACE => {
-                self.nv.undefine(index, rest)?;
+                self.nv.undefine(handle, index, rest)?;
+                Output::default()
+            }
+            CC_HIERARCHY_CHANGE_AUTH => {
+                self.hierarchies.change_auth(handle, rest)?;
+                // platformAuth is part of the saved state, which a change therefore voids (Part 3 24.8 actions).
+                if handle == RH_PLATFORM {
+                    self.saved = None;
+                }
+                Output::default()
+            }
+            CC_CLEAR_CONTROL => {
+                self.hierarchies.clear_control(handle, rest)?;
+                Output::default()
+            }
+            CC_CLEAR => {
+                self.clear(rest)?;
                 Output::default()
             }
             CC_NV_WRITE => {
@@ -287,6 +329,20 @@ impl Device {
         })
     }
 
+    /// `TPM2_Clear` (Part 3 24.6). Sessions stay; the update counter advances, which voids a policy that read it and,
+    /// in `execute`, what `TPM2_Shutdown(STATE)` saved.
+    fn clear(&mut self, parameters: &[u8]) -> Result<(), u32> {
+        end(parameters)?;
+        if self.hierarchies.clear_disabled() {
+            return Err(RC_DISABLED);
+        }
+        self.hierarchies.clear();
+        self.keys.clear();
+        self.nv.clear();
+        self.pcrs.advance_counter();
+        Ok(())
+    }
+
     /// `TPM2_FlushContext`: a session or a loaded object, named by a parameter.
     fn flush(&mut self, mut parameters: &[u8]) -> Result<Vec<u8>, u32> {
         let handle = take(&mut parameters).map(u32::from_be_bytes);
@@ -320,6 +376,10 @@ impl Device {
             .saved
             .take()
             .map_or_else(Pcrs::default, |saved| saved.started_from(resume));
+        // platformAuth lasts through a Resume only (Part 1 13.3).
+        if !resume {
+            self.hierarchies.reset_platform();
+        }
         self.sessions = Sessions::default();
         self.keys.flush_all();
         self.started = true;
