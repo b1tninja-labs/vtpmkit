@@ -5,6 +5,7 @@ pub(crate) const ST_RSP_COMMAND: u16 = 0x00C4;
 pub(crate) const ST_NO_SESSIONS: u16 = 0x8001;
 pub(crate) const ST_SESSIONS: u16 = 0x8002;
 
+pub(crate) const CC_EVICT_CONTROL: u32 = 0x0000_0120;
 pub(crate) const CC_NV_UNDEFINE_SPACE: u32 = 0x0000_0122;
 pub(crate) const CC_CLEAR: u32 = 0x0000_0126;
 pub(crate) const CC_CLEAR_CONTROL: u32 = 0x0000_0127;
@@ -76,6 +77,8 @@ pub(crate) const RC_POLICY_FAIL: u32 = 0x09D;
 pub(crate) const RC_POLICY_CC: u32 = 0x0A4;
 pub(crate) const RC_RESERVED_BITS: u32 = 0xA1;
 pub(crate) const RC_HASH: u32 = 0x083;
+pub(crate) const RC_HIERARCHY: u32 = 0x085;
+pub(crate) const RC_RANGE: u32 = 0x08D;
 pub(crate) const RC_VALUE: u32 = 0x084;
 pub(crate) const RC_HANDLE: u32 = 0x08B;
 pub(crate) const RC_MODE: u32 = 0x089;
@@ -129,6 +132,9 @@ pub(crate) const HT_SAVED_SESSION: u8 = 0x03;
 pub(crate) const HT_PERMANENT: u8 = 0x40;
 pub(crate) const HT_PERSISTENT: u8 = 0x81;
 pub(crate) const HT_TRANSIENT: u8 = 0x80;
+/// `PLATFORM_PERSISTENT`: persistent handles below it are the owner's to assign, from it up the platform's (Part 2
+/// Table 29, Part 3 28.5).
+pub(crate) const PLATFORM_PERSISTENT: u32 = 0x8180_0000;
 /// `TRANSIENT_FIRST`: the handle of the first loaded object.
 pub(crate) const TRANSIENT_FIRST: u32 = 0x8000_0000;
 pub(crate) const SE_HMAC: u8 = 0x00;

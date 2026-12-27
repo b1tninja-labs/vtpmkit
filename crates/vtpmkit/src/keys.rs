@@ -1,5 +1,5 @@
-//! ECC P-256 keys under the owner hierarchy: `TPM2_CreatePrimary`, `TPM2_Create`, `TPM2_Load`, `TPM2_ReadPublic` and
-//! `TPM2_Sign`.
+//! ECC P-256 keys under the owner hierarchy: `TPM2_CreatePrimary`, `TPM2_Create`, `TPM2_Load`, `TPM2_ReadPublic`,
+//! `TPM2_Sign` and `TPM2_EvictControl`.
 //!
 //! Basis: Library Rev 01.59 Part 3 12.1, 12.2, 20.2 and 24.1; Part 1 22.2 to 22.5 (the private area), 26.5 (Qualified
 //! Name), 27.8 (creation data); Part 2 `TPMT_PUBLIC`, `TPMA_OBJECT`, `TPMS_CREATION_DATA`, `TPMT_TK_CREATION`.
@@ -11,6 +11,14 @@
 //!
 //! The seed and proof of the owner hierarchy are random, held in memory, and lost with the device. A primary key is
 //! derived from the seed and the whole template by a derivation of this device's own; no other TPM derives the same key.
+//!
+//! A persistent object (Part 3 28.5) is a copy of a loaded one under a handle the caller chose. It survives any
+//! `TPM2_Startup`, and so a TPM Reset, but only as long as the process: it is held in memory and nothing is written to
+//! disk (decision D5). It takes no slot of the loaded objects, also while a command uses it, so such a command never
+//! answers `TPM_RC_OBJECT_MEMORY` on its account. Every key here is in the owner hierarchy, so the platform can make
+//! none persistent, its handle range is always empty, and it can only evict.
+
+use std::collections::BTreeMap;
 
 use hmac::Mac;
 use p256::ecdsa::signature::hazmat::PrehashSigner;
@@ -18,11 +26,11 @@ use p256::ecdsa::{Signature, SigningKey};
 
 use crate::codes::{
     ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_NULL, ALG_SHA256, ECC_NIST_P256, HT_PERSISTENT,
-    HT_TRANSIENT, RC_ATTRIBUTES, RC_BINDING, RC_CURVE, RC_FAILURE, RC_HANDLE, RC_HASH,
-    RC_INSUFFICIENT, RC_INTEGRITY, RC_KDF, RC_KEY, RC_MODE, RC_OBJECT_MEMORY, RC_REFERENCE_H0,
-    RC_SCHEME, RC_SEQUENCE, RC_SIZE, RC_SYMMETRIC, RC_TICKET, RC_TYPE, RC_VALUE, RH_ENDORSEMENT,
-    RH_NULL, RH_OWNER, RH_PLATFORM, ST_CREATION, ST_HASHCHECK, TRANSIENT_FIRST, in_handle,
-    in_parameter,
+    HT_TRANSIENT, PLATFORM_PERSISTENT, RC_ATTRIBUTES, RC_BINDING, RC_CURVE, RC_FAILURE, RC_HANDLE,
+    RC_HASH, RC_HIERARCHY, RC_INSUFFICIENT, RC_INTEGRITY, RC_KDF, RC_KEY, RC_MODE, RC_NV_DEFINED,
+    RC_NV_SPACE, RC_OBJECT_MEMORY, RC_RANGE, RC_REFERENCE_H0, RC_SCHEME, RC_SEQUENCE, RC_SIZE,
+    RC_SYMMETRIC, RC_TICKET, RC_TYPE, RC_VALUE, RH_ENDORSEMENT, RH_NULL, RH_OWNER, RH_PLATFORM,
+    ST_CREATION, ST_HASHCHECK, TRANSIENT_FIRST, in_handle, in_parameter,
 };
 use crate::crypto::{DIGEST, cfb, hash, hmac, kdfa, mac, random};
 use crate::hash as hash_check;
@@ -31,6 +39,8 @@ use crate::wire::{buffer, end, push_buffer, take};
 
 /// Objects that can be loaded at once: the profile's minimum (PTP 1.05 4.1, `TPM_PT_HR_TRANSIENT_MIN`).
 const SLOTS: usize = 3;
+/// Objects that can be persistent at once: the profile's minimum (PTP 1.05 4.1, `TPM_PT_HR_PERSISTENT_MIN`).
+const PERSISTENT: usize = 7;
 
 const FIXED_TPM: u32 = 1 << 1;
 const FIXED_PARENT: u32 = 1 << 4;
@@ -52,6 +62,8 @@ pub(crate) struct Keys {
     platform_proof: Option<[u8; DIGEST]>,
     endorsement_proof: Option<[u8; DIGEST]>,
     slots: [Option<Object>; SLOTS],
+    /// By persistent handle; at most `PERSISTENT`.
+    persistent: BTreeMap<u32, Object>,
 }
 
 /// Says how many objects are loaded and nothing of what is in them: seeds, proofs, `authValue`s and private keys are not
@@ -61,6 +73,7 @@ impl std::fmt::Debug for Keys {
         let loaded = self.slots.iter().flatten().count();
         f.debug_struct("Keys")
             .field("loaded", &loaded)
+            .field("persistent", &self.persistent.len())
             .finish_non_exhaustive()
     }
 }
@@ -381,27 +394,53 @@ fn scheme(from: &mut &[u8]) -> Result<bool, u32> {
     }
 }
 
+impl Object {
+    /// The copy that `TPM2_EvictControl` keeps. A sequence is in the null hierarchy and has none.
+    fn persistent_copy(&self) -> Option<Self> {
+        let kind = match &self.kind {
+            Kind::Storage(seed) => Kind::Storage(*seed),
+            Kind::Signing { key, schemed } => Kind::Signing {
+                key: key.clone(),
+                schemed: *schemed,
+            },
+            Kind::Sequence(_) => return None,
+        };
+        Some(Self {
+            public: self.public.clone(),
+            name: self.name.clone(),
+            qualified_name: self.qualified_name.clone(),
+            auth: self.auth.clone(),
+            policy: self.policy.clone(),
+            user_with_auth: self.user_with_auth,
+            kind,
+        })
+    }
+}
+
 impl Keys {
+    /// The loaded or persistent object that a handle names.
     fn object(&self, handle: u32) -> Option<&Object> {
+        if handle.to_be_bytes()[0] == HT_PERSISTENT {
+            return self.persistent.get(&handle);
+        }
         let slot = usize::try_from(handle.checked_sub(TRANSIENT_FIRST)?).ok()?;
         self.slots.get(slot)?.as_ref()
     }
 
-    /// The entity of the loaded object that a handle names.
+    /// The entity of the loaded or persistent object that a handle names.
     pub(crate) fn entity(&self, handle: u32) -> Result<Entity, u32> {
         self.object_entity(handle, 1)
     }
 
-    /// The loaded object or sequence that handle `n` of a command names.
+    /// The object or sequence, loaded or persistent, that handle `n` of a command names.
     pub(crate) fn object_entity(&self, handle: u32, n: u32) -> Result<Entity, u32> {
-        // A persistent handle names an object too, but there are none (Part 3 5.4).
-        if handle.to_be_bytes()[0] == HT_PERSISTENT {
-            return Err(in_handle(RC_HANDLE, n));
-        }
-        if handle.to_be_bytes()[0] != HT_TRANSIENT {
-            return Err(in_handle(RC_VALUE, n));
-        }
-        let object = self.object(handle).ok_or(RC_REFERENCE_H0 + n - 1)?;
+        // What is missing is said differently for the two kinds of handle (Part 3 5.4).
+        let missing = match handle.to_be_bytes()[0] {
+            HT_TRANSIENT => RC_REFERENCE_H0 + n - 1,
+            HT_PERSISTENT => in_handle(RC_HANDLE, n),
+            _ => return Err(in_handle(RC_VALUE, n)),
+        };
+        let object = self.object(handle).ok_or(missing)?;
         // A policy never authorizes a sequence (Part 4 `IsAuthPolicyAvailable`).
         let sequence = matches!(object.kind, Kind::Sequence(_));
         Ok(Entity {
@@ -427,6 +466,10 @@ impl Keys {
 
     /// The sequence that handle `n` of a command names.
     pub(crate) fn sequence(&mut self, handle: u32, n: u32) -> Result<&mut Sequence, u32> {
+        // A sequence is never persistent.
+        if self.persistent.contains_key(&handle) {
+            return Err(in_handle(RC_MODE, n));
+        }
         let slot = handle
             .checked_sub(TRANSIENT_FIRST)
             .and_then(|i| usize::try_from(i).ok());
@@ -446,6 +489,55 @@ impl Keys {
             .zip(&self.slots)
             .filter_map(|(handle, slot)| slot.as_ref().map(|_| handle))
             .collect()
+    }
+
+    /// The handles of the persistent objects, in order.
+    pub(crate) fn persistent_handles(&self) -> Vec<u32> {
+        self.persistent.keys().copied().collect()
+    }
+
+    /// `TPM2_EvictControl` (Part 3 28.5): makes a copy of the loaded object `handle` persistent, or evicts the
+    /// persistent object `handle`. `auth` is the owner or the platform, already authorized, and `handle` names an object.
+    pub(crate) fn evict_control(
+        &mut self,
+        auth: u32,
+        handle: u32,
+        mut parameters: &[u8],
+    ) -> Result<(), u32> {
+        let wanted = take(&mut parameters)
+            .map(u32::from_be_bytes)
+            .ok_or(in_parameter(RC_INSUFFICIENT, 1))?;
+        if wanted.to_be_bytes()[0] != HT_PERSISTENT {
+            return Err(in_parameter(RC_VALUE, 1));
+        }
+        end(parameters)?;
+        if handle.to_be_bytes()[0] == HT_PERSISTENT {
+            if wanted != handle {
+                return Err(in_handle(RC_HANDLE, 2));
+            }
+            // Either may evict: an object in the platform's range, which the owner may not, cannot exist here.
+            self.persistent.remove(&handle);
+            return Ok(());
+        }
+        let object = self.object(handle).ok_or(RC_REFERENCE_H0 + 1)?;
+        let copy = object
+            .persistent_copy()
+            .ok_or(in_handle(RC_ATTRIBUTES, 2))?;
+        // The platform persists only its own hierarchy's objects, and there are none here.
+        if auth == RH_PLATFORM {
+            return Err(in_handle(RC_HIERARCHY, 2));
+        }
+        if wanted >= PLATFORM_PERSISTENT {
+            return Err(in_parameter(RC_RANGE, 1));
+        }
+        if self.persistent.contains_key(&wanted) {
+            return Err(RC_NV_DEFINED);
+        }
+        if self.persistent.len() >= PERSISTENT {
+            return Err(RC_NV_SPACE);
+        }
+        self.persistent.insert(wanted, copy);
+        Ok(())
     }
 
     fn load_into_slot(&mut self, object: Object) -> Result<u32, u32> {
@@ -697,8 +789,8 @@ impl Keys {
         })
     }
 
-    /// `TPM2_Clear` (Part 3 24.6): every object goes, all being in the storage hierarchy, with that hierarchy's seed and
-    /// proof and the endorsement proof. New ones are made on first use. The platform proof stays.
+    /// `TPM2_Clear` (Part 3 24.6): every object goes, persistent ones too, all being in the storage hierarchy, with that
+    /// hierarchy's seed and proof and the endorsement proof. New ones are made on first use. The platform proof stays.
     pub(crate) fn clear(&mut self) {
         // Every object here is in the owner hierarchy. A sequence is in none and stays (Part 3 24.6).
         for slot in &mut self.slots {
@@ -709,11 +801,13 @@ impl Keys {
                 *slot = None;
             }
         }
+        self.persistent.clear();
         self.owner = None;
         self.endorsement_proof = None;
     }
 
-    /// Unloads every object, as any `TPM2_Startup` does. The hierarchy's seed and proof stay.
+    /// Unloads every loaded object, as any `TPM2_Startup` does. Persistent objects and the hierarchy's seed and proof
+    /// stay.
     pub(crate) fn flush_all(&mut self) {
         self.slots = Default::default();
     }

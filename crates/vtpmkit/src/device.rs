@@ -12,12 +12,14 @@
 //! - Part 3 24.6 to 24.8 (`TPM2_Clear`, `ClearControl`, `HierarchyChangeAuth`, in `hierarchy.rs`).
 //! - Part 3 17.4 to 17.7 (hash and event sequences, in `sequence.rs`; no HMAC sequences).
 //! - Part 3 12.4 (`TPM2_ReadPublic`, in `keys.rs`) and 16.1 (`TPM2_GetRandom`).
+//! - Part 3 28.5 (`TPM2_EvictControl`, in `keys.rs`): "persistent" is for the life of the process; nothing is written to
+//!   disk. The platform's physical presence is not asked.
 //! - Part 2 Tables 23, 101, 113 and 119 for layouts; values are in `codes.rs`.
 //!
 //! Gaps against those clauses, all deliberate for now:
 //!
 //! - A session only authorizes (`TPM2_PCR_Extend`, `PCR_Event`, `PCR_Reset`, the key commands of `keys.rs`, the NV commands of
-//!   `nv.rs`, those of `hierarchy.rs` and the sequence commands): elsewhere a sessions tag is
+//!   `nv.rs`, those of `hierarchy.rs`, `TPM2_EvictControl` and the sequence commands): elsewhere a sessions tag is
 //!   refused with `TPM_RC_AUTH_CONTEXT`,
 //!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
 //!   SHA-256 only, as are policy and trial sessions; there is no parameter encryption (see `session.rs`).
@@ -35,17 +37,17 @@
 use crate::capability::{self, Loaded};
 use crate::codes::{
     CC_CLEAR, CC_CLEAR_CONTROL, CC_CREATE, CC_CREATE_PRIMARY, CC_EVENT_SEQUENCE_COMPLETE,
-    CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_HASH, CC_HASH_SEQUENCE_START,
-    CC_HIERARCHY_CHANGE_AUTH, CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_EXTEND, CC_NV_INCREMENT,
-    CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE, CC_PCR_EVENT,
-    CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_COMMAND_CODE,
-    CC_POLICY_GET_DIGEST, CC_POLICY_OR, CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART,
-    CC_READ_PUBLIC, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN, CC_SIGN,
-    CC_START_AUTH_SESSION, CC_STARTUP, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_FAIL,
-    RC_AUTH_MISSING, RC_BAD_AUTH, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_DISABLED,
-    RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_LOCKOUT, RH_NULL, RH_OWNER,
-    RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle,
-    in_parameter, in_session,
+    CC_EVICT_CONTROL, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_HASH,
+    CC_HASH_SEQUENCE_START, CC_HIERARCHY_CHANGE_AUTH, CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_EXTEND,
+    CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE,
+    CC_NV_WRITE, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE,
+    CC_POLICY_COMMAND_CODE, CC_POLICY_GET_DIGEST, CC_POLICY_OR, CC_POLICY_PASSWORD, CC_POLICY_PCR,
+    CC_POLICY_RESTART, CC_READ_PUBLIC, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN,
+    CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT,
+    RC_AUTH_FAIL, RC_AUTH_MISSING, RC_BAD_AUTH, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE,
+    RC_DISABLED, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_LOCKOUT, RH_NULL,
+    RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE,
+    in_handle, in_parameter, in_session,
 };
 use crate::commands;
 use crate::crypto::random;
@@ -91,7 +93,7 @@ impl Device {
     /// `TPM2_Startup` that follows, from any `TPM2_Shutdown` before this call: after `Shutdown(STATE)`,
     /// `Startup(STATE)` restores PCR 0 to 15 and the update counter (TPM Resume) and `Startup(CLEAR)` restores only
     /// the counter (TPM Restart); otherwise only `Startup(CLEAR)` is accepted (TPM Reset). Loaded objects and sessions
-    /// never survive. NV indexes, the owner hierarchy's seed and proof, ownerAuth, lockoutAuth and `TPM2_ClearControl`'s
+    /// never survive. Persistent objects, NV indexes, the owner hierarchy's seed and proof, ownerAuth, lockoutAuth and `TPM2_ClearControl`'s
     /// flag always do; platformAuth only through a Resume. Nothing is written to disk.
     pub fn tpm_init(&mut self) {
         self.started = false;
@@ -231,6 +233,15 @@ impl Device {
                 return Err(in_handle(RC_VALUE, 1));
             }
             (CC_CREATE_PRIMARY, _) => self.hierarchies.entity(handle, &[RH_OWNER])?,
+            (CC_EVICT_CONTROL, _) => {
+                let mut entity = self.hierarchies.entity(handle, &[RH_OWNER, RH_PLATFORM])?;
+                index = take(&mut rest)
+                    .map(u32::from_be_bytes)
+                    .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
+                // The object needs no authorization, but its Name is in cpHash (Part 1 18.7).
+                entity.name.extend(self.keys.object_entity(index, 2)?.name);
+                entity
+            }
             (CC_NV_DEFINE_SPACE, _) => self.hierarchies.entity(handle, &[RH_OWNER, RH_PLATFORM])?,
             (CC_HIERARCHY_CHANGE_AUTH, _) => self
                 .hierarchies
@@ -291,6 +302,10 @@ impl Device {
             CC_CREATE => self.keys.create(handle, rest)?,
             CC_LOAD => self.keys.load(handle, rest)?,
             CC_SIGN => self.keys.sign(handle, rest)?,
+            CC_EVICT_CONTROL => {
+                self.keys.evict_control(handle, index, rest)?;
+                Output::default()
+            }
             CC_NV_DEFINE_SPACE => {
                 self.nv.define(handle, rest)?;
                 Output::default()

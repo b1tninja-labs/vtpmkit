@@ -105,8 +105,9 @@ fn handles(first: u32, loaded: &Loaded<'_>) -> Result<Vec<u32>, u32> {
             let sessions = loaded.sessions.handles();
             return Ok(sessions.filter(|h| h & 0x00FF_FFFF >= slot).collect());
         }
-        // No context is ever saved, and nothing is made persistent.
-        HT_SAVED_SESSION | HT_PERSISTENT => Vec::new(),
+        // No context is ever saved.
+        HT_SAVED_SESSION => Vec::new(),
+        HT_PERSISTENT => loaded.keys.persistent_handles(),
         HT_TRANSIENT => loaded.keys.handles(),
         HT_PERMANENT => PERMANENT.to_vec(),
         _ => return Err(in_parameter(RC_HANDLE, 2)),

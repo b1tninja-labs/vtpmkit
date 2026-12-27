@@ -15,7 +15,8 @@ use vtpmkit::Device;
 const OWNER: u32 = 0x4000_0001;
 
 /// Every command the device implements, as `TPM_CAP_COMMANDS` names it. A new command needs its `TPMA_CC` here.
-const COMMANDS: [u32; 38] = [
+const COMMANDS: [u32; 39] = [
+    0x0440_0120, // EvictControl
     0x0440_0122, // NV_UndefineSpace
     0x02C0_0126, // Clear
     0x0240_0127, // ClearControl
@@ -162,11 +163,11 @@ fn the_commands_are_listed_with_their_attributes() {
     for first in [0x144, 0x13F] {
         assert_eq!(
             commands(&mut device, first, 2),
-            (true, COMMANDS[13..15].to_vec()),
+            (true, COMMANDS[14..16].to_vec()),
             "{first:#x}"
         );
     }
-    assert_eq!(commands(&mut device, 0x18C, 1), (false, vec![COMMANDS[37]]));
+    assert_eq!(commands(&mut device, 0x18C, 1), (false, vec![COMMANDS[38]]));
     assert_eq!(commands(&mut device, 0x18D, 9), (false, Vec::new()));
     assert_eq!(commands(&mut device, 0, 0), (true, Vec::new()));
 }
@@ -320,7 +321,7 @@ fn loaded_objects_are_listed_until_flushed() {
     assert_eq!(all(&mut device, first + 1), [second]);
     flush(&mut device, first);
     assert_eq!(all(&mut device, 0x8000_0000), [second]);
-    // Nothing is made persistent.
+    // Loaded objects are not persistent ones.
     assert_eq!(all(&mut device, 0x8100_0000), Vec::<u32>::new());
 }
 
