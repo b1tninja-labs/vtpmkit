@@ -102,13 +102,18 @@ fn extendable(index: u32) -> Result<(), u32> {
 }
 
 /// Whether a change to this PCR advances the update counter (PTP 1.05 Table 6, `TPM_PT_PCR_NO_INCREMENT`).
-const fn counted(index: u32) -> bool {
+pub(crate) const fn counted(index: u32) -> bool {
     !matches!(index, 16 | 21..=23)
 }
 
 /// Whether `TPM2_Shutdown(STATE)` preserves this PCR for TPM Resume (PTP 1.05 Table 6, `TPM_PT_PCR_SAVE`).
-const fn state_saved(index: u32) -> bool {
+pub(crate) const fn state_saved(index: u32) -> bool {
     index < 16
+}
+
+/// Whether `TPM2_PCR_Reset` takes this PCR from locality 0 (PTP 1.05 Table 6).
+pub(crate) const fn resettable(index: u32) -> bool {
+    matches!(index, 16 | 23)
 }
 
 #[derive(Debug, Clone)]
@@ -219,7 +224,7 @@ impl Pcrs {
     pub(crate) fn reset(&mut self, index: u32, parameters: &[u8]) -> Result<(), u32> {
         end(parameters)?;
         // PTP 1.05 Table 6: from locality 0 only these two can be reset.
-        if !matches!(index, 16 | 23) {
+        if !resettable(index) {
             return Err(RC_LOCALITY);
         }
         for bank in &mut self.banks {

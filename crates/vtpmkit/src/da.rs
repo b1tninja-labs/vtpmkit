@@ -127,11 +127,18 @@ impl Da {
             self.failed_tries += 1;
         }
         self.used = false;
+        // A Shutdown before this Startup is used up.
+        self.orderly = false;
         if self.lockout_recovery == 0 {
             self.lockout_enabled = true;
         }
         self.healing = Duration::ZERO;
         self.locked = Duration::ZERO;
+    }
+
+    /// Whether a `TPM2_Shutdown` came after the last `TPM2_Startup` and still stands.
+    pub(crate) fn is_orderly(&self) -> bool {
+        self.orderly
     }
 
     /// `TPM2_Shutdown` of either type.

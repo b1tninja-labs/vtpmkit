@@ -10,8 +10,10 @@
 //! assert_eq!(response, [0x80, 0x01, 0, 0, 0, 10, 0, 0, 0, 0]);
 //! ```
 //!
-//! Implemented: `TPM2_Startup`, `Shutdown`, `GetCapability` (algorithms, handles, commands, PCRs and TPM properties),
-//! `PCR_Read`, `PCR_Extend`, `PCR_Event`, `PCR_Reset`, `StartAuthSession` (unbound, unsalted, SHA-256; HMAC, policy and
+//! Implemented: `TPM2_Startup`, `Shutdown`, `GetCapability` (algorithms, handles, commands, PCRs, PCR properties, ECC curves and TPM
+//! properties), `SelfTest`, `IncrementalSelfTest` and `GetTestResult` (software known-answer tests), `TestParms`,
+//! `StirRandom`,
+//! //! `PCR_Read`, `PCR_Extend`, `PCR_Event`, `PCR_Reset`, `StartAuthSession` (unbound, unsalted, SHA-256; HMAC, policy and
 //! trial), `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR`, `PolicyRestart`,
 //! `PolicyGetDigest`, `PolicySecret` (no expiration, so no ticket), `PolicyAuthorize`, `FlushContext`,
 //! `CreatePrimary`, `Create`, `Load`, `ReadPublic`, `Sign` (ECC P-256, owner hierarchy), `LoadExternal` (a public key only)
@@ -42,7 +44,9 @@ mod hash;
 mod hierarchy;
 mod keys;
 mod nv;
+mod params;
 mod pcr;
+mod selftest;
 mod sequence;
 mod session;
 mod wire;

@@ -147,8 +147,8 @@ fn the_revision_is_read_from_the_properties() {
 #[test]
 fn the_identity_says_virtual_and_names_no_vendor() {
     let mut wire = started();
-    let (more, list) = properties(&mut wire, Property::MANUFACTURER.0, 100);
-    assert!(!more);
+    let (more, list) = properties(&mut wire, Property::MANUFACTURER.0, 5);
+    assert!(more);
     // A simulator's value in the TCG registry (1.08, Table 3), so nobody's product.
     let simulator = u32::from_be_bytes(*b"SIM0");
     assert_eq!(list[0], (Property::MANUFACTURER.0, simulator));
@@ -168,19 +168,13 @@ fn a_query_returns_one_group_and_says_when_there_is_more() {
     assert_eq!(properties(&mut wire, 0x100, 1).1[0].0, 0x100);
     // Exactly the rest, one fewer, and none asked for.
     assert_eq!(
-        properties(&mut wire, 0x108, 2),
-        (
-            false,
-            vec![
-                (0x108, u32::from_be_bytes(*b"virt")),
-                (0x109, u32::from_be_bytes(*b"ual\0")),
-            ]
-        )
+        properties(&mut wire, 0x12C, 2),
+        (false, vec![(0x12C, 1024), (0x12D, 0)])
     );
-    assert!(properties(&mut wire, 0x108, 1).0);
+    assert!(properties(&mut wire, 0x12C, 1).0);
     assert_eq!(properties(&mut wire, 0x108, 0), (true, Vec::new()));
     // Past the last, and in groups that hold nothing: no run into another group.
-    for first in [0x10A, 0x212, 0x300] {
+    for first in [0x12E, 0x213, 0x300] {
         assert_eq!(
             properties(&mut wire, first, 100),
             (false, Vec::new()),
@@ -192,7 +186,7 @@ fn a_query_returns_one_group_and_says_when_there_is_more() {
 #[test]
 fn what_is_not_implemented_is_refused() {
     let mut wire = started();
-    let ask = query(Capability::ECC_CURVES.0, 0, 1);
+    let ask = query(Capability::AUTH_POLICIES.0, 0, 1);
     let code = send(&mut wire, CommandCode::GET_CAPABILITY, &ask).unwrap_err();
     assert_eq!(code.base_name(), Some("TPM_RC_VALUE"));
     let short = send(&mut wire, CommandCode::GET_CAPABILITY, &ask[..6]).unwrap_err();

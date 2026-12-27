@@ -20,6 +20,8 @@
 //! - Part 3 12.3 and 20.1 (`TPM2_LoadExternal` of a public key, `TPM2_VerifySignature`, in `keys/external.rs`).
 //! - Part 3 31.11, 31.12 and 31.14 (the NV locks, in `nv.rs`).
 //! - Part 3 23.2, 23.4 and 23.16 (`TPM2_PolicySecret`, `TPM2_PolicyAuthorize`, in `session.rs`).
+//! - Part 3 10.2 to 10.4 (self tests, in `selftest.rs`), 16.2 and 30.3 (`TPM2_StirRandom`, `TestParms`, in
+//!   `params.rs`).
 //! - Part 2 Tables 23, 101, 113 and 119 for layouts; values are in `codes.rs`.
 //!
 //! Gaps against those clauses, all deliberate for now:
@@ -37,9 +39,10 @@
 //! - No clock: dictionary attack recovery happens only as [`Device::time_passed`] says that time has.
 //! - PCR banks cannot be reallocated.
 //! - What `TPM2_Shutdown` saves is held in the `Device` and is lost with it; [`Device::tpm_init`] is the only power cycle.
-//! - `TPM2_GetCapability` answers the algorithms, handles, commands, PCR allocation and a few TPM properties; other
-//!   categories are refused with `TPM_RC_VALUE`.
-//! - No Failure mode, localities or self test.
+//! - `TPM2_GetCapability` answers the algorithms, handles, commands, PCR allocation and properties, ECC curves and
+//!   the TPM properties of things that are here; other categories are refused with `TPM_RC_VALUE`.
+//! - No localities. Self tests run only when `TPM2_SelfTest` or `TPM2_IncrementalSelfTest` asks (see `selftest.rs`),
+//!   not on first use of an algorithm; in failure mode `TPM2_GetCapability` answers as usual.
 
 use core::time::Duration;
 
@@ -47,19 +50,21 @@ use crate::capability::{self, Loaded};
 use crate::codes::{
     CC_CLEAR, CC_CLEAR_CONTROL, CC_CREATE, CC_CREATE_PRIMARY, CC_DICTIONARY_ATTACK_LOCK_RESET,
     CC_DICTIONARY_ATTACK_PARAMETERS, CC_EVENT_SEQUENCE_COMPLETE, CC_EVICT_CONTROL,
-    CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_HASH, CC_HASH_SEQUENCE_START,
-    CC_HIERARCHY_CHANGE_AUTH, CC_HMAC, CC_HMAC_START, CC_LOAD, CC_LOAD_EXTERNAL,
-    CC_NV_DEFINE_SPACE, CC_NV_EXTEND, CC_NV_GLOBAL_WRITE_LOCK, CC_NV_INCREMENT, CC_NV_READ,
-    CC_NV_READ_LOCK, CC_NV_READ_PUBLIC, CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE,
-    CC_NV_WRITE_LOCK, CC_OBJECT_CHANGE_AUTH, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ,
-    CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_AUTHORIZE, CC_POLICY_COMMAND_CODE,
-    CC_POLICY_GET_DIGEST, CC_POLICY_OR, CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART,
-    CC_POLICY_SECRET, CC_READ_PUBLIC, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN,
-    CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, CC_UNSEAL, CC_VERIFY_SIGNATURE, HT_NV_INDEX,
-    HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_AUTH_UNAVAILABLE, RC_BAD_TAG,
-    RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_DISABLED, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS,
-    RC_VALUE, RH_ENDORSEMENT, RH_LOCKOUT, RH_NULL, RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS,
-    ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle, in_parameter,
+    CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_GET_TEST_RESULT, CC_HASH,
+    CC_HASH_SEQUENCE_START, CC_HIERARCHY_CHANGE_AUTH, CC_HMAC, CC_HMAC_START,
+    CC_INCREMENTAL_SELF_TEST, CC_LOAD, CC_LOAD_EXTERNAL, CC_NV_DEFINE_SPACE, CC_NV_EXTEND,
+    CC_NV_GLOBAL_WRITE_LOCK, CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_LOCK, CC_NV_READ_PUBLIC,
+    CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE, CC_NV_WRITE_LOCK, CC_OBJECT_CHANGE_AUTH,
+    CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE,
+    CC_POLICY_AUTHORIZE, CC_POLICY_COMMAND_CODE, CC_POLICY_GET_DIGEST, CC_POLICY_OR,
+    CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART, CC_POLICY_SECRET, CC_READ_PUBLIC,
+    CC_SELF_TEST, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN, CC_SIGN,
+    CC_START_AUTH_SESSION, CC_STARTUP, CC_STIR_RANDOM, CC_TEST_PARMS, CC_UNSEAL,
+    CC_VERIFY_SIGNATURE, HT_NV_INDEX, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING,
+    RC_AUTH_UNAVAILABLE, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_DISABLED, RC_FAILURE,
+    RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_ENDORSEMENT, RH_LOCKOUT, RH_NULL,
+    RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE,
+    in_handle, in_parameter,
 };
 use crate::commands;
 use crate::crypto::random;
@@ -68,7 +73,9 @@ use crate::hash;
 use crate::hierarchy::Hierarchies;
 use crate::keys::{Entity, Keys, Output};
 use crate::nv::{Access, Nv};
+use crate::params::{self, Stirred};
 use crate::pcr::{self, Pcrs};
+use crate::selftest::SelfTests;
 use crate::sequence;
 use crate::session::Sessions;
 use crate::wire::{end, length, push_buffer, take};
@@ -90,6 +97,10 @@ pub struct Device {
     nv: Nv,
     hierarchies: Hierarchies,
     da: Da,
+    tests: SelfTests,
+    stirred: Stirred,
+    /// The last `TPM2_Startup` followed a `TPM2_Shutdown` that still stood.
+    orderly: bool,
     /// The PCRs as `TPM2_Shutdown(STATE)` saved them, until a change or a `TPM2_Startup` voids that.
     saved: Option<Pcrs>,
 }
@@ -122,6 +133,8 @@ impl Device {
     /// `CLEAR_STCLEAR` it is then unwritten, and an orderly one at a Reset. Nothing is written to disk.
     pub fn tpm_init(&mut self) {
         self.started = false;
+        // Which also ends failure mode (Part 3 10.1).
+        self.tests = SelfTests::default();
     }
 
     /// Says that the device has been powered for `elapsed` more time, which is all the time there is for it: it reads
@@ -173,6 +186,11 @@ impl Device {
             return Err(RC_COMMAND_CODE);
         };
         let code = row.code;
+        // In failure mode only these two are taken, and with no session (Part 3 10.1, 10.4).
+        let asks = matches!(code, CC_GET_TEST_RESULT | CC_GET_CAPABILITY);
+        if self.tests.failed() && !(asks && tag == ST_NO_SESSIONS) {
+            return Err(RC_FAILURE);
+        }
         if !self.started && code != CC_STARTUP {
             return Err(RC_INITIALIZE);
         }
@@ -194,7 +212,12 @@ impl Device {
             CC_READ_PUBLIC => self.keys.read_public(rest),
             CC_LOAD_EXTERNAL => self.keys.load_external(rest),
             CC_VERIFY_SIGNATURE => self.keys.verify_signature(rest),
-            CC_GET_RANDOM => get_random(rest),
+            CC_GET_RANDOM => get_random(rest, &self.stirred),
+            CC_STIR_RANDOM => self.stirred.stir(rest),
+            CC_SELF_TEST => self.tests.self_test(rest),
+            CC_INCREMENTAL_SELF_TEST => self.tests.incremental(rest),
+            CC_GET_TEST_RESULT => self.tests.result(rest),
+            CC_TEST_PARMS => params::test_parms(rest),
             CC_HASH => hash::command(&mut self.keys, rest),
             CC_HASH_SEQUENCE_START => sequence::start(&mut self.keys, rest),
             CC_POLICY_AUTHORIZE => self.sessions.policy_authorize(rest, &self.keys),
@@ -213,6 +236,7 @@ impl Device {
                     nv: &self.nv,
                     hierarchies: &self.hierarchies,
                     da: &self.da,
+                    orderly: self.orderly,
                 },
             ),
             // A row of the table with no arm here.
@@ -591,6 +615,7 @@ impl Device {
         }
         self.sessions = Sessions::default();
         self.keys.flush_all();
+        self.orderly = self.da.is_orderly();
         self.da.start_up();
         self.started = true;
         Ok(Vec::new())
@@ -635,12 +660,12 @@ enum Reply {
 const MAX_RANDOM: usize = 48;
 
 /// `TPM2_GetRandom`: asking for more than fits is not an error (Part 3 16.1).
-fn get_random(mut parameters: &[u8]) -> Result<Vec<u8>, u32> {
+fn get_random(mut parameters: &[u8], stirred: &Stirred) -> Result<Vec<u8>, u32> {
     let wanted = take(&mut parameters)
         .map(u16::from_be_bytes)
         .ok_or(in_parameter(RC_INSUFFICIENT, 1))?;
     end(parameters)?;
-    let octets = random::<MAX_RANDOM>()?;
+    let octets = stirred.mix(random::<MAX_RANDOM>()?);
     let mut out = Vec::new();
     push_buffer(&mut out, &octets[..usize::from(wanted).min(MAX_RANDOM)]);
     Ok(out)
@@ -655,4 +680,45 @@ fn response(tag: u16, code: u32, parameters: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&code.to_be_bytes());
     out.extend_from_slice(parameters);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Device;
+
+    /// The response code of a command with no handles, with `tag` and `parameters`.
+    fn send(device: &mut Device, tag: u8, code: u32, parameters: &[u8]) -> u32 {
+        let size = u8::try_from(10 + parameters.len()).unwrap();
+        let mut command = vec![0x80, tag, 0, 0, 0, size];
+        command.extend_from_slice(&code.to_be_bytes());
+        command.extend_from_slice(parameters);
+        let reply = device.execute(&command);
+        u32::from_be_bytes(reply[6..10].try_into().unwrap())
+    }
+
+    /// No command can make a test fail, so the failure is put in here (Part 3 10.1).
+    #[test]
+    fn failure_mode_takes_only_the_questions_until_init() {
+        let mut device = Device::new();
+        assert_eq!(send(&mut device, 1, 0x144, &[0, 0]), 0);
+        device.tests.fail();
+        // SelfTest, GetRandom, Shutdown and Startup.
+        for (code, parameters) in [
+            (0x143, &[1][..]),
+            (0x17B, &[0, 1]),
+            (0x145, &[0, 0]),
+            (0x144, &[0, 0]),
+        ] {
+            assert_eq!(send(&mut device, 1, code, parameters), 0x101, "{code:#x}");
+        }
+        let capability = [0, 0, 0, 6, 0, 0, 1, 0, 0, 0, 0, 1];
+        assert_eq!(send(&mut device, 1, 0x17A, &capability), 0);
+        assert_eq!(send(&mut device, 1, 0x17C, &[]), 0);
+        // With a session tag neither is taken.
+        assert_eq!(send(&mut device, 2, 0x17C, &[]), 0x101);
+        assert_eq!(send(&mut device, 2, 0x17A, &capability), 0x101);
+        device.tpm_init();
+        assert_eq!(send(&mut device, 1, 0x144, &[0, 0]), 0);
+        assert_eq!(send(&mut device, 1, 0x17B, &[0, 1]), 0);
+    }
 }
