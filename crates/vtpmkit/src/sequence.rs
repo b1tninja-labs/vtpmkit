@@ -1,21 +1,24 @@
-//! Hash and event sequences: `TPM2_HashSequenceStart`, `TPM2_SequenceUpdate`, `TPM2_SequenceComplete` and
-//! `TPM2_EventSequenceComplete`.
+//! Hash, event and HMAC sequences: `TPM2_HashSequenceStart`, `TPM2_SequenceUpdate`, `TPM2_SequenceComplete` and
+//! `TPM2_EventSequenceComplete`. `TPM2_HMAC_Start`, which needs a key, is in `keys.rs`.
 //!
 //! Basis: Library Rev 01.59 Part 1 32.4, Part 3 17.4 to 17.7 with their detailed actions; Part 4 `AllocateSequenceSlot`,
 //! `ObjectCreateHashSequence`, `ObjectCreateEventSequence` and `TicketIsSafe`; errata 1.8 2.8.
 //!
 //! A sequence takes one of the slots of the loaded objects (`keys.rs`). Its Name is empty, only its `authValue`
-//! authorizes it, `TPM2_FlushContext` or a `TPM2_Startup` abandons it and a successful completion flushes it. There are
-//! no HMAC sequences.
+//! authorizes it, `TPM2_FlushContext` or a `TPM2_Startup` abandons it and a successful completion flushes it.
+//!
+//! An HMAC sequence holds the state of its key's HMAC, so it goes on after the key is flushed, evicted or cleared. Its
+//! completion gives no ticket, whatever the hierarchy named (Part 3 17.6).
 //!
 //! A hash-check ticket is safe only if the first buffer the sequence was given, by an update or by the completion, has at
 //! least the four octets of `TPM_GENERATED_VALUE` and does not start with them. So unlike `TPM2_Hash`, data shorter than
 //! that gets no ticket, and neither does a sequence whose first update is empty.
 
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256, Sha384};
 
 use crate::codes::{
-    ALG_NULL, ALG_SHA256, ALG_SHA384, RC_HASH, RC_INSUFFICIENT, RC_MODE, RC_SIZE,
+    ALG_NULL, ALG_SHA256, ALG_SHA384, RC_HASH, RC_INSUFFICIENT, RC_MODE, RC_SIZE, RH_NULL,
     TPM_GENERATED_VALUE, in_handle, in_parameter,
 };
 use crate::hash;
@@ -24,9 +27,9 @@ use crate::pcr::Pcrs;
 use crate::wire::{end, push_buffer, take, take_slice};
 
 /// The longest `authValue`: a `TPM2B_AUTH` holds the largest digest implemented, SHA-384.
-const MOST_AUTH: usize = 48;
+pub(crate) const MOST_AUTH: usize = 48;
 /// `MAX_DIGEST_BUFFER`, as for `TPM2_Hash`.
-const MOST_DATA: usize = 1024;
+pub(crate) const MOST_DATA: usize = 1024;
 
 /// The state of a sequence.
 pub(crate) enum Sequence {
@@ -36,7 +39,11 @@ pub(crate) enum Sequence {
         safe: Option<bool>,
     },
     /// One digest for each PCR bank.
-    Event { sha256: Sha256, sha384: Sha384 },
+    Event {
+        sha256: Sha256,
+        sha384: Sha384,
+    },
+    Hmac(Box<Hmac<Sha256>>),
 }
 
 /// A running digest.
@@ -76,7 +83,7 @@ fn safe_to_sign(first: &[u8]) -> bool {
 }
 
 /// A `TPM2B` of at most `most` octets, as parameter `n`.
-fn limited<'a>(from: &mut &'a [u8], most: usize, n: u32) -> Result<&'a [u8], u32> {
+pub(crate) fn limited<'a>(from: &mut &'a [u8], most: usize, n: u32) -> Result<&'a [u8], u32> {
     let short = in_parameter(RC_INSUFFICIENT, n);
     let size = usize::from(take(from).map(u16::from_be_bytes).ok_or(short)?);
     if size > most {
@@ -122,6 +129,7 @@ pub(crate) fn update(keys: &mut Keys, handle: u32, mut parameters: &[u8]) -> Res
             sha256.update(data);
             sha384.update(data);
         }
+        Sequence::Hmac(mac) => mac.update(data),
     }
     Ok(())
 }
@@ -135,17 +143,26 @@ pub(crate) fn complete(
     let data = limited(&mut parameters, MOST_DATA, 1)?;
     let hierarchy = hash::hierarchy(&mut parameters, 2)?;
     end(parameters)?;
-    let Sequence::Hash { state, safe } = keys.sequence(handle, 1)? else {
-        return Err(in_handle(RC_MODE, 1));
-    };
-    let safe = safe.unwrap_or_else(|| safe_to_sign(data));
-    let mut state = state.clone();
-    let alg = state.alg();
-    state.update(data);
-    let digest = state.finalize();
     let mut out = Vec::new();
-    push_buffer(&mut out, &digest);
-    hash::validation(&mut out, keys, hierarchy, safe, alg, &digest)?;
+    match keys.sequence(handle, 1)? {
+        Sequence::Hash { state, safe } => {
+            let safe = safe.unwrap_or_else(|| safe_to_sign(data));
+            let mut state = state.clone();
+            let alg = state.alg();
+            state.update(data);
+            let digest = state.finalize();
+            push_buffer(&mut out, &digest);
+            hash::validation(&mut out, keys, hierarchy, safe, alg, &digest)?;
+        }
+        Sequence::Hmac(mac) => {
+            let mut mac = mac.clone();
+            mac.update(data);
+            push_buffer(&mut out, &mac.finalize().into_bytes());
+            // The null ticket.
+            hash::validation(&mut out, keys, RH_NULL, false, ALG_SHA256, &[])?;
+        }
+        Sequence::Event { .. } => return Err(in_handle(RC_MODE, 1)),
+    }
     keys.flush(handle)?;
     Ok(out)
 }

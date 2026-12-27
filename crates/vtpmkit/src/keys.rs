@@ -1,13 +1,21 @@
-//! ECC P-256 keys. The device's own are under the owner hierarchy: `TPM2_CreatePrimary`, `TPM2_Create`, `TPM2_Load`,
-//! `TPM2_ReadPublic`, `TPM2_Sign` and `TPM2_EvictControl`. A caller's public key, and verification, are in `external.rs`.
+//! ECC P-256 and HMAC keys. The device's own are under the owner hierarchy: `TPM2_CreatePrimary`, `TPM2_Create`,
+//! `TPM2_Load`, `TPM2_ReadPublic`, `TPM2_Sign` (ECC), `TPM2_HMAC` and `TPM2_EvictControl`. A caller's public key, and
+//! verification, are in `external.rs`.
 //!
 //! Basis: Library Rev 01.59 Part 3 12.1, 12.2, 20.2 and 24.1; Part 1 22.2 to 22.5 (the private area), 26.5 (Qualified
 //! Name), 27.8 (creation data); Part 2 `TPMT_PUBLIC`, `TPMA_OBJECT`, `TPMS_CREATION_DATA`, `TPMT_TK_CREATION`.
 //!
-//! Only two shapes of key are taken: a storage parent (restricted, decrypt, AES-128-CFB) and an unrestricted signing key
-//! (ECDSA with SHA-256). Both are `fixedTPM`, `fixedParent` and `sensitiveDataOrigin`; with `noDA` clear, dictionary
-//! attack protection covers the key's `authValue` (`da.rs`). A storage parent
-//! has `userWithAuth` and no `authPolicy`; a signing key may clear the one and name the other (Part 1 19.7).
+//! Only three shapes of key are taken: a storage parent (ECC, restricted, decrypt, AES-128-CFB), an unrestricted ECC
+//! signing key (ECDSA with SHA-256) and an unrestricted keyedHash signing key, which is an HMAC key with the scheme HMAC
+//! over SHA-256 (Part 4 `SchemeChecks` allows a key that only signs no other). All are `fixedTPM`, `fixedParent` and
+//! `sensitiveDataOrigin`; with `noDA` clear, dictionary attack protection covers the key's `authValue` (`da.rs`). A
+//! storage parent has `userWithAuth` and no `authPolicy`; a signing key may clear the one and name the other (Part 1
+//! 19.7).
+//!
+//! An HMAC key is 32 octets that only the device has: random for a child, derived under a label of its own for a primary.
+//! A caller cannot supply one (`sensitiveDataOrigin`), so it is never a proof, a `seedValue` or a key that protects a
+//! private area or a session, and `TPM2_HMAC` cannot make a ticket or any other HMAC that the device trusts. Sealed data
+//! objects, derivation parents and keyedHash keys that decrypt are not taken.
 //!
 //! The seed and proof of the owner hierarchy are random, held in memory, and lost with the device. A primary key is
 //! derived from the seed and the whole template by a derivation of this device's own; no other TPM derives the same key.
@@ -20,22 +28,24 @@
 
 use std::collections::BTreeMap;
 
-use hmac::Mac;
+use hmac::{Hmac, Mac};
 use p256::ecdsa::signature::hazmat::PrehashSigner;
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+use sha2::Sha256;
 
 use crate::codes::{
-    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_NULL, ALG_SHA256, ECC_NIST_P256, HT_PERSISTENT,
-    HT_TRANSIENT, PLATFORM_PERSISTENT, RC_ATTRIBUTES, RC_BINDING, RC_CURVE, RC_FAILURE, RC_HANDLE,
-    RC_HASH, RC_HIERARCHY, RC_INSUFFICIENT, RC_INTEGRITY, RC_KDF, RC_KEY, RC_MODE, RC_NV_DEFINED,
-    RC_NV_SPACE, RC_OBJECT_MEMORY, RC_RANGE, RC_REFERENCE_H0, RC_SCHEME, RC_SEQUENCE, RC_SIZE,
-    RC_SYMMETRIC, RC_TICKET, RC_TYPE, RC_VALUE, RH_ENDORSEMENT, RH_NULL, RH_OWNER, RH_PLATFORM,
-    ST_CREATION, ST_HASHCHECK, TRANSIENT_FIRST, in_handle, in_parameter,
+    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_HMAC, ALG_KEYEDHASH, ALG_NULL, ALG_SHA256,
+    ALG_SHA384, ALG_XOR, ECC_NIST_P256, HT_PERSISTENT, HT_TRANSIENT, PLATFORM_PERSISTENT,
+    RC_ATTRIBUTES, RC_BINDING, RC_CURVE, RC_FAILURE, RC_HANDLE, RC_HASH, RC_HIERARCHY,
+    RC_INSUFFICIENT, RC_INTEGRITY, RC_KDF, RC_KEY, RC_MODE, RC_NV_DEFINED, RC_NV_SPACE,
+    RC_OBJECT_MEMORY, RC_RANGE, RC_REFERENCE_H0, RC_SCHEME, RC_SEQUENCE, RC_SIZE, RC_SYMMETRIC,
+    RC_TICKET, RC_TYPE, RC_VALUE, RH_ENDORSEMENT, RH_NULL, RH_OWNER, RH_PLATFORM, ST_CREATION,
+    ST_HASHCHECK, TRANSIENT_FIRST, in_handle, in_parameter,
 };
 use crate::crypto::{DIGEST, cfb, hash, hmac, kdfa, mac, random};
 use crate::da::Guard;
 use crate::hash as hash_check;
-use crate::sequence::Sequence;
+use crate::sequence::{self, Sequence};
 use crate::wire::{buffer, end, push_buffer, take};
 
 /// Objects that can be loaded at once: the profile's minimum (PTP 1.05 4.1, `TPM_PT_HR_TRANSIENT_MIN`).
@@ -111,15 +121,28 @@ enum Kind {
         /// The key's public area names a scheme, so `inScheme` need not.
         schemed: bool,
     },
+    /// A keyedHash signing key: the HMAC key.
+    Hmac([u8; DIGEST]),
     /// A public key that `TPM2_LoadExternal` brought, with no private part.
     External(Box<VerifyingKey>),
     /// A hash or event sequence, which has no public area and an empty Name.
     Sequence(Box<Sequence>),
 }
 
+/// The kinds of key that are made and loaded.
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    /// An ECC storage parent.
+    Storage,
+    /// An ECC signing key.
+    Signing,
+    /// A keyedHash signing key.
+    Hmac,
+}
+
 /// A `TPMT_PUBLIC` that this device takes.
 struct Public<'a> {
-    storage: bool,
+    shape: Shape,
     schemed: bool,
     policy: &'a [u8],
     user_with_auth: bool,
@@ -127,7 +150,9 @@ struct Public<'a> {
     guard: Guard,
     /// Every octet before `unique`.
     head: &'a [u8],
+    /// An ECC key's `x`, or a keyedHash key's `unique`.
     x: &'a [u8],
+    /// Empty for a keyedHash key.
     y: &'a [u8],
 }
 
@@ -159,19 +184,23 @@ fn public(octets: &[u8], n: u32) -> Result<Public<'_>, u32> {
     let bad = |code| in_parameter(code, n);
     let mut from = octets;
     let word = |from: &mut &[u8]| take(from).map(u16::from_be_bytes).ok_or(short);
-    if word(&mut from)? != ALG_ECC {
-        return Err(bad(RC_TYPE));
-    }
+    let hmac = match word(&mut from)? {
+        ALG_ECC => false,
+        ALG_KEYEDHASH => true,
+        _ => return Err(bad(RC_TYPE)),
+    };
     if word(&mut from)? != ALG_SHA256 {
         return Err(bad(RC_HASH));
     }
     let attributes = u32::from_be_bytes(take(&mut from).ok_or(short)?);
     let user_with_auth = attributes & USER_WITH_AUTH != 0;
-    let storage = match attributes {
-        _ if attributes | NO_DA == STORAGE => true,
-        _ if attributes | NO_DA | USER_WITH_AUTH == SIGNING => false,
+    let shape = match attributes {
+        _ if !hmac && attributes | NO_DA == STORAGE => Shape::Storage,
+        _ if attributes | NO_DA | USER_WITH_AUTH == SIGNING && hmac => Shape::Hmac,
+        _ if attributes | NO_DA | USER_WITH_AUTH == SIGNING => Shape::Signing,
         _ => return Err(bad(RC_ATTRIBUTES)),
     };
+    let storage = shape == Shape::Storage;
     let policy = buffer(&mut from).ok_or(short)?;
     // A storage parent's commands are not authorized by policy here.
     if storage && !policy.is_empty() {
@@ -180,6 +209,24 @@ fn public(octets: &[u8], n: u32) -> Result<Public<'_>, u32> {
     // A policy is a digest of the Name's hash.
     if !policy.is_empty() && policy.len() != DIGEST {
         return Err(bad(RC_SIZE));
+    }
+    if hmac {
+        keyed_hash_scheme(&mut from, n)?;
+        let head = octets.get(..octets.len() - from.len()).unwrap_or_default();
+        let unique = buffer(&mut from).ok_or(short)?;
+        if unique.len() > DIGEST || !from.is_empty() {
+            return Err(bad(RC_SIZE));
+        }
+        return Ok(Public {
+            shape,
+            schemed: true,
+            policy,
+            user_with_auth,
+            guard: guard(attributes),
+            head,
+            x: unique,
+            y: &[],
+        });
     }
     let symmetric = word(&mut from)?;
     if storage {
@@ -212,19 +259,51 @@ fn public(octets: &[u8], n: u32) -> Result<Public<'_>, u32> {
         return Err(bad(RC_SIZE));
     }
     Ok(Public {
-        storage,
+        shape,
         schemed,
         policy,
         user_with_auth,
-        guard: if attributes & NO_DA != 0 {
-            Guard::Exempt
-        } else {
-            Guard::Counted
-        },
+        guard: guard(attributes),
         head,
         x,
         y,
     })
+}
+
+/// What `noDA` says.
+const fn guard(attributes: u32) -> Guard {
+    if attributes & NO_DA != 0 {
+        Guard::Exempt
+    } else {
+        Guard::Counted
+    }
+}
+
+/// The `TPMT_KEYEDHASH_SCHEME` of a key that only signs, in parameter `n`: HMAC with SHA-256, the only hash taken.
+fn keyed_hash_scheme(from: &mut &[u8], n: u32) -> Result<(), u32> {
+    let bad = |code| in_parameter(code, n);
+    let mut word = || {
+        take(from)
+            .map(u16::from_be_bytes)
+            .ok_or(bad(RC_INSUFFICIENT))
+    };
+    match word()? {
+        ALG_HMAC if word()? == ALG_SHA256 => Ok(()),
+        ALG_HMAC => Err(bad(RC_HASH)),
+        ALG_NULL | ALG_XOR => Err(bad(RC_SCHEME)),
+        _ => Err(bad(RC_VALUE)),
+    }
+}
+
+/// The `unique` of a keyedHash object: the digest of its `seedValue` and then its secret (Part 2 12.2.3.1).
+fn keyed_unique(seed_value: &[u8], secret: &[u8]) -> [u8; DIGEST] {
+    hash(&[seed_value, secret])
+}
+
+fn keyed_octets(head: &[u8], unique: &[u8]) -> Vec<u8> {
+    let mut out = head.to_vec();
+    push_buffer(&mut out, unique);
+    out
 }
 
 /// The point of a private key, or nothing if the octets are not one.
@@ -255,16 +334,21 @@ fn creation(mut from: &[u8]) -> Result<Creation<'_>, u32> {
     if !sensitive.is_empty() {
         return Err(in_parameter(RC_SIZE, 1));
     }
-    // An asymmetric key takes no data from the caller.
-    if !data.is_empty() {
-        return Err(in_parameter(RC_VALUE, 1));
-    }
     let auth = trimmed(auth);
     if auth.len() > DIGEST {
         return Err(in_parameter(RC_SIZE, 1));
     }
     let template = buffer(&mut from).ok_or(short(2))?;
     let public = public(template, 2)?;
+    // No key takes data from the caller. For a keyedHash key it is at odds with `sensitiveDataOrigin` (Part 3 12.1).
+    if !data.is_empty() {
+        let code = if public.shape == Shape::Hmac {
+            RC_ATTRIBUTES
+        } else {
+            RC_VALUE
+        };
+        return Err(in_parameter(code, 1));
+    }
     let outside = buffer(&mut from).ok_or(short(3))?;
     // sizeof(TPMT_HA) with the largest hash here, SHA-384.
     if outside.len() > 50 {
@@ -335,11 +419,12 @@ fn protection(seed: &[u8], name: &[u8]) -> Result<([u8; 16], [u8; DIGEST]), u32>
 fn wrap(
     seed: &[u8],
     name: &[u8],
+    kind: u16,
     auth: &[u8],
     seed_value: &[u8],
     private: &[u8],
 ) -> Result<Vec<u8>, u32> {
-    let mut area = ALG_ECC.to_be_bytes().to_vec();
+    let mut area = kind.to_be_bytes().to_vec();
     // Padded to its largest size, so that the blob does not show how long it is.
     let mut padded = auth.to_vec();
     padded.resize(DIGEST, 0);
@@ -368,7 +453,7 @@ struct Sensitive {
 }
 
 /// The `authValue`, `seedValue` and private key out of what `wrap` made. The HMAC is checked before anything is read.
-fn unwrap(seed: &[u8], name: &[u8], mut from: &[u8]) -> Result<Sensitive, u32> {
+fn unwrap(seed: &[u8], name: &[u8], kind: u16, mut from: &[u8]) -> Result<Sensitive, u32> {
     let failed = in_parameter(RC_INTEGRITY, 1);
     let outer = buffer(&mut from).ok_or(failed)?;
     let (key, integrity) = protection(seed, name)?;
@@ -382,7 +467,7 @@ fn unwrap(seed: &[u8], name: &[u8], mut from: &[u8]) -> Result<Sensitive, u32> {
     cfb(key, iv, &mut plain, false);
     let mut rest = plain.as_slice();
     let mut area = buffer(&mut rest).ok_or(failed)?;
-    if take(&mut area).map(u16::from_be_bytes) != Some(ALG_ECC) {
+    if take(&mut area).map(u16::from_be_bytes) != Some(kind) {
         return Err(failed);
     }
     let mut next = || buffer(&mut area).map(<[u8]>::to_vec).ok_or(failed);
@@ -412,12 +497,22 @@ fn scheme(from: &mut &[u8]) -> Result<bool, u32> {
     }
 }
 
+/// A `TPMI_ALG_HASH+` as parameter 2, of the hashes that this device has.
+fn hash_alg(from: &mut &[u8]) -> Result<u16, u32> {
+    let alg = take(from).map(u16::from_be_bytes);
+    match alg.ok_or(in_parameter(RC_INSUFFICIENT, 2))? {
+        alg @ (ALG_NULL | ALG_SHA256 | ALG_SHA384) => Ok(alg),
+        _ => Err(in_parameter(RC_HASH, 2)),
+    }
+}
+
 impl Object {
     /// The copy that `TPM2_EvictControl` keeps. A sequence is in the null hierarchy and has none, and an external key,
     /// having only its public part, has none either (Part 3 28.5).
     fn persistent_copy(&self) -> Option<Self> {
         let kind = match &self.kind {
             Kind::Storage(seed) => Kind::Storage(*seed),
+            Kind::Hmac(key) => Kind::Hmac(*key),
             Kind::Signing { key, schemed } => Kind::Signing {
                 key: key.clone(),
                 schemed: *schemed,
@@ -627,27 +722,35 @@ impl Keys {
         let owner = self.owner()?;
         // All of the template, unique included, and nothing else that the caller chose.
         let template = hash(&[wanted.template]);
-        let (key, x, y) = (0u32..16)
-            .find_map(|counter| {
-                let private: [u8; DIGEST] = kdfa(
-                    &owner.seed,
-                    "vtpm primary",
-                    &template,
-                    &counter.to_be_bytes(),
-                )
-                .ok()?;
-                key_pair(&private)
-            })
-            .ok_or(RC_FAILURE)?;
-        let kind = if wanted.public.storage {
-            Kind::Storage(kdfa(&owner.seed, "vtpm seedValue", &template, &[])?)
+        let (kind, public) = if wanted.public.shape == Shape::Hmac {
+            // A label of its own: nothing else derived from the seed is this key.
+            let key = kdfa(&owner.seed, "vtpm hmac key", &template, &[])?;
+            let seed_value: [u8; DIGEST] = kdfa(&owner.seed, "vtpm seedValue", &template, &[])?;
+            let unique = keyed_unique(&seed_value, &key);
+            (Kind::Hmac(key), keyed_octets(wanted.public.head, &unique))
         } else {
-            Kind::Signing {
-                key: Box::new(key),
-                schemed: wanted.public.schemed,
-            }
+            let (key, x, y) = (0u32..16)
+                .find_map(|counter| {
+                    let private: [u8; DIGEST] = kdfa(
+                        &owner.seed,
+                        "vtpm primary",
+                        &template,
+                        &counter.to_be_bytes(),
+                    )
+                    .ok()?;
+                    key_pair(&private)
+                })
+                .ok_or(RC_FAILURE)?;
+            let kind = if wanted.public.shape == Shape::Storage {
+                Kind::Storage(kdfa(&owner.seed, "vtpm seedValue", &template, &[])?)
+            } else {
+                Kind::Signing {
+                    key: Box::new(key),
+                    schemed: wanted.public.schemed,
+                }
+            };
+            (kind, public_octets(wanted.public.head, &x, &y))
         };
-        let public = public_octets(wanted.public.head, &x, &y);
         let hierarchy = RH_OWNER.to_be_bytes();
         let mut out = Vec::new();
         let parent = (ALG_NULL, &hierarchy[..], &hierarchy[..]);
@@ -677,22 +780,32 @@ impl Keys {
             return Err(in_handle(RC_TYPE, 1));
         };
         let wanted = creation(parameters)?;
-        let (private, x, y) = loop {
-            let private = random::<DIGEST>()?;
-            // Fails only for zero or a value not below the order of the curve.
-            if let Some((_, x, y)) = key_pair(&private) {
-                break (private, x, y);
-            }
-        };
-        let public = public_octets(wanted.public.head, &x, &y);
-        let seed_value = if wanted.public.storage {
-            random::<DIGEST>()?.to_vec()
+        let (private, seed_value, public, alg) = if wanted.public.shape == Shape::Hmac {
+            let key = random::<DIGEST>()?;
+            let seed_value = random::<DIGEST>()?.to_vec();
+            let unique = keyed_unique(&seed_value, &key);
+            let public = keyed_octets(wanted.public.head, &unique);
+            (key, seed_value, public, ALG_KEYEDHASH)
         } else {
-            Vec::new()
+            let (private, x, y) = loop {
+                let private = random::<DIGEST>()?;
+                // Fails only for zero or a value not below the order of the curve.
+                if let Some((_, x, y)) = key_pair(&private) {
+                    break (private, x, y);
+                }
+            };
+            let seed_value = if wanted.public.shape == Shape::Storage {
+                random::<DIGEST>()?.to_vec()
+            } else {
+                Vec::new()
+            };
+            let public = public_octets(wanted.public.head, &x, &y);
+            (private, seed_value, public, ALG_ECC)
         };
         let wrapped = wrap(
             seed,
             &name_of(&[&public]),
+            alg,
             wanted.auth,
             &seed_value,
             &private,
@@ -725,18 +838,35 @@ impl Keys {
             auth,
             seed_value,
             private,
-        } = unwrap(seed, &name, wrapped)?;
+        } = unwrap(
+            seed,
+            &name,
+            if area.shape == Shape::Hmac {
+                ALG_KEYEDHASH
+            } else {
+                ALG_ECC
+            },
+            wrapped,
+        )?;
         let binding = in_parameter(RC_BINDING, 1);
-        let (key, x, y) = key_pair(&private).ok_or(binding)?;
-        if area.x != x || area.y != y {
-            return Err(binding);
-        }
-        let kind = if area.storage {
-            Kind::Storage(seed_value.try_into().map_err(|_| binding)?)
+        let kind = if area.shape == Shape::Hmac {
+            let key = <[u8; DIGEST]>::try_from(private).map_err(|_| binding)?;
+            if area.x != keyed_unique(&seed_value, &key) {
+                return Err(binding);
+            }
+            Kind::Hmac(key)
         } else {
-            Kind::Signing {
-                key: Box::new(key),
-                schemed: area.schemed,
+            let (key, x, y) = key_pair(&private).ok_or(binding)?;
+            if area.x != x || area.y != y {
+                return Err(binding);
+            }
+            if area.shape == Shape::Storage {
+                Kind::Storage(seed_value.try_into().map_err(|_| binding)?)
+            } else {
+                Kind::Signing {
+                    key: Box::new(key),
+                    schemed: area.schemed,
+                }
             }
         };
         let qualified_name = name_of(&[&parent.qualified_name, &name]);
@@ -823,6 +953,42 @@ impl Keys {
         })
     }
 
+    /// The HMAC that the key `handle` starts with `hashAlg`, the last parameter of `TPM2_HMAC` and `TPM2_HMAC_Start`,
+    /// which has been read. Every HMAC key here is unrestricted, signs and has the scheme HMAC with SHA-256.
+    fn keyed(&self, handle: u32, alg: u16) -> Result<Hmac<Sha256>, u32> {
+        let object = self.object(handle).ok_or(RC_REFERENCE_H0)?;
+        let Kind::Hmac(key) = &object.kind else {
+            return Err(in_handle(RC_TYPE, 1));
+        };
+        // TPM_ALG_NULL stands for the key's own; another hash is at odds with it.
+        if alg != ALG_NULL && alg != ALG_SHA256 {
+            return Err(in_parameter(RC_VALUE, 2));
+        }
+        mac(key, &[])
+    }
+
+    /// `TPM2_HMAC` (Part 3 15.5): `buffer` and `hashAlg`. Returns `outHMAC`.
+    pub(crate) fn hmac(&self, handle: u32, mut parameters: &[u8]) -> Result<Vec<u8>, u32> {
+        let data = sequence::limited(&mut parameters, sequence::MOST_DATA, 1)?;
+        let alg = hash_alg(&mut parameters)?;
+        end(parameters)?;
+        let mut mac = self.keyed(handle, alg)?;
+        mac.update(data);
+        let mut out = Vec::new();
+        push_buffer(&mut out, &mac.finalize().into_bytes());
+        Ok(out)
+    }
+
+    /// `TPM2_HMAC_Start` (Part 3 17.2): `auth` and `hashAlg`. Returns the handle of the sequence, which keeps the key's
+    /// state and so no longer needs the key.
+    pub(crate) fn hmac_start(&mut self, handle: u32, mut parameters: &[u8]) -> Result<u32, u32> {
+        let auth = sequence::limited(&mut parameters, sequence::MOST_AUTH, 1)?;
+        let alg = hash_alg(&mut parameters)?;
+        end(parameters)?;
+        let mac = self.keyed(handle, alg)?;
+        self.start_sequence(trimmed(auth), Sequence::Hmac(Box::new(mac)))
+    }
+
     /// `TPM2_Clear` (Part 3 24.6): the objects of the storage and endorsement hierarchies go, persistent ones of the
     /// storage hierarchy too, with the storage seed and proof and the endorsement proof. New ones are made on first use.
     /// The platform proof stays.
@@ -862,12 +1028,114 @@ impl Keys {
 
 #[cfg(test)]
 mod tests {
+    use ring::hmac;
+
+    use super::*;
+
     /// No command shows the key that encrypts a private area, so its dependence on the Name is checked here.
     #[test]
     fn the_key_that_protects_a_child_depends_on_its_name() {
-        let seed = [1; super::DIGEST];
-        let (first, _) = super::protection(&seed, b"one name").unwrap();
-        let (second, _) = super::protection(&seed, b"another").unwrap();
+        let seed = [1; DIGEST];
+        let (first, _) = protection(&seed, b"one name").unwrap();
+        let (second, _) = protection(&seed, b"another").unwrap();
         assert_ne!(first, second);
+    }
+
+    /// The parameters of a creation command for an HMAC key with no password.
+    fn hmac_creation() -> Vec<u8> {
+        let mut template = vec![0, 8, 0, 0x0B, 0, 4, 4, 0x72, 0, 0, 0, 5, 0, 0x0B, 0, 0];
+        let mut out = vec![0, 4, 0, 0, 0, 0];
+        push_buffer(&mut out, &std::mem::take(&mut template));
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        out
+    }
+
+    fn secret(keys: &Keys, handle: u32) -> [u8; DIGEST] {
+        match keys.object(handle).unwrap().kind {
+            Kind::Hmac(key) => key,
+            _ => panic!("not an HMAC key"),
+        }
+    }
+
+    fn ring_hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, key);
+        hmac::sign(&key, data).as_ref().to_vec()
+    }
+
+    /// No command shows an HMAC key, so what `TPM2_HMAC` computes is compared with another implementation here.
+    #[test]
+    fn tpm2_hmac_is_hmac_sha256_under_the_keys_secret() {
+        let mut keys = Keys::default();
+        let handle = keys
+            .create_primary(&hmac_creation())
+            .unwrap()
+            .handle
+            .unwrap();
+        let out = keys
+            .hmac(handle, &[0, 4, b'd', b'a', b't', b'a', 0, 0x10])
+            .unwrap();
+        assert_eq!(out[2..], ring_hmac(&secret(&keys, handle), b"data"));
+    }
+
+    /// The secrets that the device's own HMACs are keyed with are none of an HMAC key's.
+    #[test]
+    fn an_hmac_key_is_no_secret_of_the_hierarchy_or_of_its_parent() {
+        let mut keys = Keys::default();
+        let handle = keys
+            .create_primary(&hmac_creation())
+            .unwrap()
+            .handle
+            .unwrap();
+        let key = secret(&keys, handle);
+        let owner = keys.owner.unwrap();
+        assert_ne!(key, owner.proof);
+        assert_ne!(key, owner.seed);
+        // Nor the value that hides it in its own public area, which a parent of the same template would use.
+        let template = [0, 8, 0, 0x0B, 0, 4, 4, 0x72, 0, 0, 0, 5, 0, 0x0B, 0, 0];
+        let seed_value: [u8; DIGEST] =
+            kdfa(&owner.seed, "vtpm seedValue", &hash(&[&template]), &[]).unwrap();
+        assert_ne!(key, seed_value);
+        let public = &keys.object(handle).unwrap().public;
+        assert_eq!(
+            public[public.len() - DIGEST..],
+            keyed_unique(&seed_value, &key)
+        );
+    }
+
+    /// Only a private area made with the parent's own keys gets this far, so these two checks are reached here.
+    #[test]
+    fn a_private_area_of_another_kind_or_secret_is_not_loaded() {
+        let mut keys = Keys::default();
+        let seed = [3; DIGEST];
+        let parent = keys
+            .load_into_slot(Object {
+                public: Vec::new(),
+                name: Vec::new(),
+                qualified_name: Vec::new(),
+                auth: Vec::new(),
+                policy: Vec::new(),
+                user_with_auth: true,
+                hierarchy: RH_OWNER,
+                guard: Guard::Exempt,
+                kind: Kind::Storage(seed),
+            })
+            .unwrap();
+        let (seed_value, key) = ([4; DIGEST], [5; DIGEST]);
+        let head = [0, 8, 0, 0x0B, 0, 4, 4, 0x72, 0, 0, 0, 5, 0, 0x0B];
+        let public = keyed_octets(&head, &keyed_unique(&seed_value, &key));
+        let mut load = |kind, secret: &[u8]| {
+            let name = name_of(&[&public]);
+            let wrapped = wrap(&seed, &name, kind, &[], &seed_value, secret).unwrap();
+            let mut parameters = Vec::new();
+            push_buffer(&mut parameters, &wrapped);
+            push_buffer(&mut parameters, &public);
+            keys.load(parent, &parameters).map(|_| ())
+        };
+        assert_eq!(load(ALG_KEYEDHASH, &key), Ok(()));
+        assert_eq!(
+            load(ALG_KEYEDHASH, &[6; DIGEST]),
+            Err(in_parameter(RC_BINDING, 1))
+        );
+        assert_eq!(load(ALG_ECC, &key), Err(in_parameter(RC_INTEGRITY, 1)));
     }
 }

@@ -3,7 +3,7 @@
 A software TPM 2.0 device that lives in memory: command bytes in, response bytes out. It is for tests and lab work that
 need no hardware. It is not a hardware TPM, claims no conformance, and protects nothing.
 
-It implements forty-eight commands: `TPM2_Startup` and `Shutdown`; `TPM2_GetCapability` for its algorithms, handles,
+It implements fifty commands: `TPM2_Startup` and `Shutdown`; `TPM2_GetCapability` for its algorithms, handles,
 commands, PCR banks and a few properties; `TPM2_PCR_Read`, `PCR_Extend`, `PCR_Event` and `PCR_Reset` on SHA-256 and
 SHA-384 banks; unbound HMAC, policy and trial sessions (`TPM2_StartAuthSession`, `TPM2_FlushContext`);
 `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR`, `PolicyRestart` and
@@ -19,15 +19,18 @@ written to disk, and they are gone with the process);
 `noDA`, NV indexes without `TPMA_NV_NO_DA` and lockoutAuth (the device has no clock: `Device::time_passed` says how
 much powered time has gone by);
 `TPM2_GetRandom`; `TPM2_Hash` with SHA-256 and SHA-384, whose hash-check ticket `Sign` verifies;
-`TPM2_HashSequenceStart`, `SequenceUpdate`, `SequenceComplete` and `EventSequenceComplete` (hash and event sequences,
-which share the three object slots; no HMAC sequences); and
-`TPM2_NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write`, `Increment`, `SetBits`, `Extend`, `Read`, `ReadLock`, `WriteLock` and `GlobalWriteLock` on ordinary,
-counter, bit field and extend indexes, with their lock, orderly and clear-on-startup attributes (no orderly counter and
-no `NV_ChangeAuth`, which needs a policy on the index). `Device::tpm_init` stands in for a power
-cycle, after which `Startup(STATE)` resumes what `Shutdown(STATE)` saved. Everything is lost when the device is dropped.
-There is no attestation command, endorsement key or guest transport. Policy support is partial: a policy session
-authorizes only `TPM2_Sign` with a signing key that has an `authPolicy` (and `TPM2_PolicySecret` for such a key),
-there is no other policy assertion, and no policy on storage keys, NV indexes, PCRs or the hierarchies.
+`TPM2_HashSequenceStart`, `SequenceUpdate`, `SequenceComplete` and `EventSequenceComplete` (hash, event and HMAC
+sequences, which share the three object slots);
+`TPM2_HMAC` and `HMAC_Start` with HMAC-SHA256 keys that `CreatePrimary` and `Create` make (the device makes the secret;
+a caller cannot supply one, and `Sign` and `VerifySignature` do not take such a key); and
+`TPM2_NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write`, `Increment`, `SetBits`, `Extend`, `Read`, `ReadLock`,
+`WriteLock` and `GlobalWriteLock` on ordinary, counter, bit field and extend indexes, with their lock, orderly and
+clear-on-startup attributes (no orderly counter and no `NV_ChangeAuth`, which needs a policy on the index).
+`Device::tpm_init` stands in for a power cycle, after which `Startup(STATE)` resumes what `Shutdown(STATE)` saved.
+Everything is lost when the device is dropped. There is no attestation command, endorsement key or guest transport.
+Policy support is partial: a policy session authorizes only `TPM2_Sign`, `HMAC` and `HMAC_Start` with a key that has an
+`authPolicy` (and `TPM2_PolicySecret` for such a key), the assertions are only those listed above, and there is no policy
+on storage keys, NV indexes, PCRs or the hierarchies.
 
 ## Use
 

@@ -21,12 +21,13 @@
 //! field and extend indexes; no `NV_ChangeAuth`),
 //! `HierarchyChangeAuth` (owner, platform and lockout), `Clear`, `ClearControl`, `EvictControl`,
 //! `DictionaryAttackLockReset`, `DictionaryAttackParameters` (with dictionary attack protection; no clock, so
-//! [`Device::time_passed`] says how much powered time has gone by), and hash and event sequences
-//! (`HashSequenceStart`, `SequenceUpdate`, `SequenceComplete`, `EventSequenceComplete`; no HMAC).
+//! [`Device::time_passed`] says how much powered time has gone by), hash, event and HMAC
+//! sequences (`HashSequenceStart`, `HMAC_Start`, `SequenceUpdate`, `SequenceComplete`, `EventSequenceComplete`), and
+//! `HMAC` with HMAC-SHA256 keys that `CreatePrimary` and `Create` make.
 //! Nothing is written to disk: a "persistent" object survives a TPM Reset ([`Device::tpm_init`]) and is lost with the
-//! process. A policy session authorizes only `Sign` with a signing key that has an `authPolicy` (and `PolicySecret` for
-//! one), and the only assertions are `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR`,
-//! `PolicySecret` and `PolicyAuthorize`: there is no policy
+//! process. A policy session authorizes only `Sign`, `HMAC` and `HMAC_Start` with a key that has an `authPolicy` (and
+//! `PolicySecret` for one), and the only assertions are `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`,
+//! `PolicyCommandCode`, `PolicyOR`, `PolicySecret` and `PolicyAuthorize`: there is no policy
 //! on storage keys, NV indexes, PCRs or the hierarchies. There is no parameter encryption,
 //! attestation command or endorsement key; the endorsement hierarchy has only a proof for hash-check tickets.
 

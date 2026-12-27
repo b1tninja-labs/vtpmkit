@@ -11,7 +11,8 @@
 //!   taken are the rows of `commands.rs`.
 //! - Part 3 24.6 to 24.8 (`TPM2_Clear`, `ClearControl`, `HierarchyChangeAuth`, in `hierarchy.rs`).
 //! - Part 3 25.2 and 25.3 (`TPM2_DictionaryAttackLockReset`, `DictionaryAttackParameters`), with lockout, in `da.rs`.
-//! - Part 3 17.4 to 17.7 (hash and event sequences, in `sequence.rs`; no HMAC sequences).
+//! - Part 3 15.5 and 17.2 (`TPM2_HMAC` and `TPM2_HMAC_Start`, in `keys.rs`), 17.4 to 17.7 (hash, event and HMAC
+//!   sequences, in `sequence.rs`).
 //! - Part 3 12.4 (`TPM2_ReadPublic`, in `keys.rs`) and 16.1 (`TPM2_GetRandom`).
 //! - Part 3 28.5 (`TPM2_EvictControl`, in `keys.rs`): "persistent" is for the life of the process; nothing is written to
 //!   disk. The platform's physical presence is not asked.
@@ -46,17 +47,18 @@ use crate::codes::{
     CC_CLEAR, CC_CLEAR_CONTROL, CC_CREATE, CC_CREATE_PRIMARY, CC_DICTIONARY_ATTACK_LOCK_RESET,
     CC_DICTIONARY_ATTACK_PARAMETERS, CC_EVENT_SEQUENCE_COMPLETE, CC_EVICT_CONTROL,
     CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_HASH, CC_HASH_SEQUENCE_START,
-    CC_HIERARCHY_CHANGE_AUTH, CC_LOAD, CC_LOAD_EXTERNAL, CC_NV_DEFINE_SPACE, CC_NV_EXTEND,
-    CC_NV_GLOBAL_WRITE_LOCK, CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_LOCK, CC_NV_READ_PUBLIC,
-    CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE, CC_NV_WRITE_LOCK, CC_PCR_EVENT,
-    CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_AUTHORIZE,
-    CC_POLICY_COMMAND_CODE, CC_POLICY_GET_DIGEST, CC_POLICY_OR, CC_POLICY_PASSWORD, CC_POLICY_PCR,
-    CC_POLICY_RESTART, CC_POLICY_SECRET, CC_READ_PUBLIC, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE,
-    CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, CC_VERIFY_SIGNATURE, HT_NV_INDEX,
-    HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_AUTH_UNAVAILABLE, RC_BAD_TAG,
-    RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_DISABLED, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS,
-    RC_VALUE, RH_ENDORSEMENT, RH_LOCKOUT, RH_NULL, RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS,
-    ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle, in_parameter,
+    CC_HIERARCHY_CHANGE_AUTH, CC_HMAC, CC_HMAC_START, CC_LOAD, CC_LOAD_EXTERNAL,
+    CC_NV_DEFINE_SPACE, CC_NV_EXTEND, CC_NV_GLOBAL_WRITE_LOCK, CC_NV_INCREMENT, CC_NV_READ,
+    CC_NV_READ_LOCK, CC_NV_READ_PUBLIC, CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE,
+    CC_NV_WRITE_LOCK, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE,
+    CC_POLICY_AUTHORIZE, CC_POLICY_COMMAND_CODE, CC_POLICY_GET_DIGEST, CC_POLICY_OR,
+    CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART, CC_POLICY_SECRET, CC_READ_PUBLIC,
+    CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION,
+    CC_STARTUP, CC_VERIFY_SIGNATURE, HT_NV_INDEX, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT,
+    RC_AUTH_MISSING, RC_AUTH_UNAVAILABLE, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE,
+    RC_DISABLED, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_ENDORSEMENT, RH_LOCKOUT,
+    RH_NULL, RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR,
+    SU_STATE, in_handle, in_parameter,
 };
 use crate::commands;
 use crate::crypto::random;
@@ -380,7 +382,6 @@ impl Device {
     }
 
     /// What an authorized command does, once its session has been accepted.
-    #[expect(clippy::too_many_lines, reason = "one arm for each command")]
     fn run_authorized(
         &mut self,
         code: u32,
@@ -394,10 +395,8 @@ impl Device {
             CC_CREATE => self.keys.create(handle, rest)?,
             CC_LOAD => self.keys.load(handle, rest)?,
             CC_SIGN => self.keys.sign(handle, rest)?,
-            CC_EVICT_CONTROL => {
-                self.keys.evict_control(handle, index, rest)?;
-                Output::default()
-            }
+            CC_HMAC | CC_HMAC_START => self.hmac(code, handle, rest)?,
+            CC_EVICT_CONTROL => self.evict_control(handle, index, rest)?,
             CC_NV_DEFINE_SPACE => {
                 self.nv.define(handle, rest)?;
                 Output::default()
@@ -501,6 +500,26 @@ impl Device {
             _ => return Err(RC_COMMAND_CODE),
         }
         Ok(Output::default())
+    }
+
+    fn evict_control(&mut self, handle: u32, index: u32, rest: &[u8]) -> Result<Output, u32> {
+        self.keys.evict_control(handle, index, rest)?;
+        Ok(Output::default())
+    }
+
+    /// `TPM2_HMAC`, or `TPM2_HMAC_Start`, whose response is the new sequence's handle and nothing else.
+    fn hmac(&mut self, code: u32, handle: u32, rest: &[u8]) -> Result<Output, u32> {
+        Ok(if code == CC_HMAC {
+            Output {
+                handle: None,
+                parameters: self.keys.hmac(handle, rest)?,
+            }
+        } else {
+            Output {
+                handle: Some(self.keys.hmac_start(handle, rest)?),
+                parameters: Vec::new(),
+            }
+        })
     }
 
     /// `TPM2_Clear` (Part 3 24.6). Sessions stay; the update counter advances, which voids a policy that read it and,
