@@ -3,12 +3,14 @@
 A software TPM 2.0 device that lives in memory: command bytes in, response bytes out. It is for tests and lab work that
 need no hardware. It is not a hardware TPM, claims no conformance, and protects nothing.
 
-It implements thirty-nine commands: `TPM2_Startup` and `Shutdown`; `TPM2_GetCapability` for its algorithms, handles,
+It implements forty-one commands: `TPM2_Startup` and `Shutdown`; `TPM2_GetCapability` for its algorithms, handles,
 commands, PCR banks and a few properties; `TPM2_PCR_Read`, `PCR_Extend`, `PCR_Event` and `PCR_Reset` on SHA-256 and
 SHA-384 banks; unbound HMAC, policy and trial sessions (`TPM2_StartAuthSession`, `TPM2_FlushContext`);
 `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR`, `PolicyRestart` and
 `PolicyGetDigest`;
 `TPM2_CreatePrimary`, `Create`, `Load`, `ReadPublic` and `Sign` with ECC P-256 keys under the owner hierarchy;
+`TPM2_LoadExternal` of a public ECC P-256 signing key (never a private part) and `TPM2_VerifySignature` (ECDSA with
+SHA-256), which returns a verified ticket;
 `TPM2_HierarchyChangeAuth` (owner, platform and lockout), `Clear` and `ClearControl`;
 `TPM2_EvictControl` (at most seven persistent keys, which survive a TPM Reset but are held in memory only: nothing is
 written to disk, and they are gone with the process);

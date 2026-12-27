@@ -14,7 +14,8 @@
 //! `PCR_Read`, `PCR_Extend`, `PCR_Event`, `PCR_Reset`, `StartAuthSession` (unbound, unsalted, SHA-256; HMAC, policy and
 //! trial), `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR`, `PolicyRestart`,
 //! `PolicyGetDigest`, `FlushContext`,
-//! `CreatePrimary`, `Create`, `Load`, `ReadPublic`, `Sign` (ECC P-256, owner hierarchy), `GetRandom`, `Hash` (SHA-256 and
+//! `CreatePrimary`, `Create`, `Load`, `ReadPublic`, `Sign` (ECC P-256, owner hierarchy), `LoadExternal` (a public key only)
+//! and `VerifySignature`, `GetRandom`, `Hash` (SHA-256 and
 //! SHA-384, with the hash-check ticket that `Sign` verifies) and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`,
 //! `Write`, `Increment`, `SetBits`, `Extend`, `Read` (ordinary, counter, bit field and extend indexes),
 //! `HierarchyChangeAuth` (owner, platform and lockout), `Clear`, `ClearControl`, and hash and event sequences

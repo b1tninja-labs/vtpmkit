@@ -30,8 +30,8 @@ const ALGORITHMS: [(u16, u32); 6] = [
     (ALG_CFB, 0x202),
 ];
 
-/// The permanent handles that some command here takes, in order. The endorsement hierarchy is only a name for a
-/// hash-check ticket.
+/// The permanent handles that some command here takes, in order. The endorsement hierarchy only names tickets
+/// and external keys.
 const PERMANENT: [u32; 6] = [
     RH_OWNER,
     RH_NULL,
