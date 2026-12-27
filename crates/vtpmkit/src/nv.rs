@@ -149,6 +149,11 @@ impl Nv {
         self.indexes.iter().find(|i| i.handle == handle)
     }
 
+    /// The Name of the index with this handle, as it is now.
+    pub(crate) fn name_of(&self, handle: u32) -> Option<Vec<u8>> {
+        self.index(handle).map(Index::name)
+    }
+
     /// The handles of the defined indexes, in no particular order.
     pub(crate) fn handles(&self) -> Vec<u32> {
         self.indexes.iter().map(|i| i.handle).collect()
@@ -177,7 +182,7 @@ impl Nv {
         Ok(())
     }
 
-    /// The entity of a command on an index: both Names, and the `authValue` of `auth_handle`. Whether that handle may
+    /// The entity of a command on an index: the Name and the `authValue` of `auth_handle`. Whether that handle may
     /// authorize the access at all is checked here, before the authorization itself (Part 1 37).
     pub(crate) fn entity(
         &self,
@@ -224,7 +229,7 @@ impl Nv {
             return Err(RC_NV_AUTHORIZATION);
         };
         Ok(Entity {
-            name: [name, index.name()].concat(),
+            name,
             auth,
             // No index has a policy; its authorization attributes are judged above.
             policy: None,

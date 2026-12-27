@@ -81,3 +81,25 @@ fn cfb_agrees_with_tpmkit_both_ways() {
     cfb128_decrypt(&Backend, &key, &iv, &mut theirs).unwrap();
     assert_eq!((ours, theirs), (plain.clone(), plain));
 }
+
+#[test]
+fn kdfa_of_several_blocks_agrees_with_tpmkit() {
+    for length in [33, 64, 100] {
+        let mut theirs = vec![0; length];
+        let bits = u32::try_from(length * 8).unwrap();
+        tpmkit::crypto::kdfa(
+            &Backend,
+            Alg::SHA256,
+            b"seed",
+            b"XOR",
+            b"u",
+            b"v",
+            bits,
+            &mut theirs,
+        )
+        .unwrap();
+        let mut ours = vec![0; length];
+        crypto::kdfa_fill(b"seed", "XOR", b"u", b"v", &mut ours).unwrap();
+        assert_eq!(ours, theirs, "{length}");
+    }
+}

@@ -296,14 +296,19 @@ fn a_reserved_attribute_bit_is_refused_as_such() {
 }
 
 #[test]
-fn only_unbound_unsalted_sha256_sessions_start() {
+fn only_unsalted_sha256_sessions_start() {
     let mut device = started();
     let null = PermanentHandle::NULL.0;
     let owner = PermanentHandle::OWNER.0;
     let hmac = SessionType::HMAC.0;
     let cases = [
         ([owner, null], hmac_parameters(&[7; 32]), "TPM_RC_VALUE"),
-        ([null, owner], hmac_parameters(&[7; 32]), "TPM_RC_VALUE"),
+        // Not an entity.
+        (
+            [null, 0x4000_0002],
+            hmac_parameters(&[7; 32]),
+            "TPM_RC_VALUE",
+        ),
         ([null, null], hmac_parameters(&[7; 15]), "TPM_RC_SIZE"),
         ([null, null], hmac_parameters(&[7; 33]), "TPM_RC_SIZE"),
         (
@@ -315,7 +320,8 @@ fn only_unbound_unsalted_sha256_sessions_start() {
         (
             [null, null],
             start_parameters(&[7; 16], hmac, Alg::AES, Alg::SHA256),
-            "TPM_RC_SYMMETRIC",
+            // The authHash is read as the key size.
+            "TPM_RC_VALUE",
         ),
         (
             [null, null],

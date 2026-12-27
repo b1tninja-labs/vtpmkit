@@ -7,7 +7,7 @@
 //! Only what the device really has is listed. The other capabilities are refused with `TPM_RC_VALUE`.
 
 use crate::codes::{
-    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_HMAC, ALG_KEYEDHASH, ALG_SHA256, ALG_SHA384,
+    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_HMAC, ALG_KEYEDHASH, ALG_SHA256, ALG_SHA384, ALG_XOR,
     CAP_ALGS, CAP_COMMANDS, CAP_HANDLES, CAP_PCRS, CAP_TPM_PROPERTIES, HT_LOADED_SESSION,
     HT_NV_INDEX, HT_PCR, HT_PERMANENT, HT_PERSISTENT, HT_SAVED_SESSION, HT_TRANSIENT, RC_HANDLE,
     RC_INSUFFICIENT, RC_VALUE, RH_ENDORSEMENT, RH_LOCKOUT, RH_NULL, RH_OWNER, RH_PLATFORM, RS_PW,
@@ -24,10 +24,11 @@ use crate::wire::{end, length, take};
 
 /// The algorithms that a command takes by identifier, in identifier order, with their `TPMA_ALGORITHM`: asymmetric 1,
 /// symmetric 2, hash 4, object 8, signing `0x100`, encrypting `0x200`, method `0x400`.
-const ALGORITHMS: [(u16, u32); 8] = [
+const ALGORITHMS: [(u16, u32); 9] = [
     (ALG_HMAC, 0x104),
     (ALG_AES, 0x002),
     (ALG_KEYEDHASH, 0x30C),
+    (ALG_XOR, 0x006),
     (ALG_SHA256, 0x004),
     (ALG_SHA384, 0x004),
     (ALG_ECDSA, 0x501),

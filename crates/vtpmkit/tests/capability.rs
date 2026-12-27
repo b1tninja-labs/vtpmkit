@@ -209,6 +209,7 @@ fn the_algorithms_are_those_a_command_takes() {
         (0x0005, 0x104), // HMAC
         (0x0006, 0x002), // AES
         (0x0008, 0x30C), // KEYEDHASH
+        (0x000A, 0x006), // XOR
         (0x000B, 0x004), // SHA256
         (0x000C, 0x004), // SHA384
         (0x0018, 0x501), // ECDSA
@@ -218,7 +219,7 @@ fn the_algorithms_are_those_a_command_takes() {
     assert_eq!(algorithms(&mut device, 0, 100), (false, expected.to_vec()));
     assert_eq!(
         algorithms(&mut device, 0x000C, 2),
-        (true, expected[4..6].to_vec())
+        (true, expected[5..7].to_vec())
     );
     assert_eq!(
         algorithms(&mut device, 0x0009, 1),

@@ -11,8 +11,8 @@
 //! ```
 //!
 //! Implemented: `TPM2_Startup`, `Shutdown`, `GetCapability` (algorithms, handles, commands, PCRs and TPM properties),
-//! `PCR_Read`, `PCR_Extend`, `PCR_Event`, `PCR_Reset`, `StartAuthSession` (unbound, unsalted, SHA-256; HMAC, policy and
-//! trial), `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR`, `PolicyRestart`,
+//! `PCR_Read`, `PCR_Extend`, `PCR_Event`, `PCR_Reset`, `StartAuthSession` (unsalted, SHA-256; HMAC, policy and trial,
+//! bound or not), `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR`, `PolicyRestart`,
 //! `PolicyGetDigest`, `PolicySecret` (no expiration, so no ticket), `PolicyAuthorize`, `FlushContext`,
 //! `CreatePrimary`, `Create`, `Load`, `ReadPublic`, `Sign` (ECC P-256, owner hierarchy), `LoadExternal` (a public key only)
 //! and `VerifySignature`, `GetRandom`, `Hash` (SHA-256 and
@@ -28,7 +28,9 @@
 //! process. A policy session authorizes only `Sign`, `HMAC` and `HMAC_Start` with a key that has an `authPolicy` (and
 //! `PolicySecret` for one), and the only assertions are `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`,
 //! `PolicyCommandCode`, `PolicyOR`, `PolicySecret` and `PolicyAuthorize`: there is no policy
-//! on storage keys, NV indexes, PCRs or the hierarchies. There is no parameter encryption,
+//! on storage keys, NV indexes, PCRs or the hierarchies. A session may encrypt the first
+//! parameter (AES-128-CFB or XOR), which hides nothing from an observer when the session has no key and the entity no
+//! `authValue`. There is no salted or audit session,
 //! attestation command or endorsement key; the endorsement hierarchy has only a proof for hash-check tickets.
 
 mod capability;
@@ -41,6 +43,7 @@ mod hash;
 mod hierarchy;
 mod keys;
 mod nv;
+mod param;
 mod pcr;
 mod sequence;
 mod session;
