@@ -12,8 +12,9 @@
 //!
 //! Implemented: `TPM2_Startup`, `Shutdown`, `GetCapability` (algorithms, handles, commands, PCRs, PCR properties, ECC
 //! curves and TPM properties), `SelfTest`, `IncrementalSelfTest` and `GetTestResult` (software known-answer tests),
-//! `TestParms`, `StirRandom`, `PCR_Read`, `PCR_Extend`, `PCR_Event`, `PCR_Reset`, `StartAuthSession` (unsalted,
-//! SHA-256; HMAC, policy and trial, bound or not), `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`,
+//! `TestParms`, `StirRandom`, `PCR_Read`, `PCR_Extend`, `PCR_Event`, `PCR_Reset`, `StartAuthSession` (SHA-256;
+//! HMAC, policy and trial, bound or not, salted with an ECC P-256 decryption key or not), `PolicyAuthValue`,
+//! `PolicyPassword`, `PolicyPCR`,
 //! `PolicyCommandCode`, `PolicyOR`, `PolicyRestart`,
 //! `PolicyGetDigest`, `PolicySecret` (no expiration, so no ticket), `PolicyAuthorize`, `FlushContext`,
 //! `CreatePrimary`, `Create`, `Load`, `ReadPublic`, `Sign` (ECC P-256, owner hierarchy), `LoadExternal` (a public key only)
@@ -33,8 +34,8 @@
 //! `PolicyCommandCode`, `PolicyOR`, `PolicySecret` and `PolicyAuthorize`: there is no policy
 //! on storage keys, NV indexes, PCRs or the hierarchies. A session may encrypt the first
 //! parameter (AES-128-CFB or XOR), which hides nothing from an observer when the session has no key and the entity no
-//! `authValue`. There is no salted or audit session,
-//! attestation command or endorsement key; the endorsement hierarchy has only a proof for hash-check tickets.
+//! `authValue`. There is no RSA or symmetric salt, no audit
+//! session, attestation command or endorsement key; the endorsement hierarchy has only a proof for hash-check tickets.
 
 mod capability;
 mod codes;

@@ -219,7 +219,7 @@ impl Keys {
             Kind::External(key) => key.as_ref(),
             // The HMAC of an HMAC key is not verified here, and only an ECDSA signature gets this far.
             Kind::Hmac(_) => return Err(in_parameter(RC_SCHEME, 2)),
-            Kind::Storage(_) | Kind::Agreement(_) | Kind::Sealed | Kind::Sequence(_) => {
+            Kind::Storage(..) | Kind::Agreement(_) | Kind::Sealed | Kind::Sequence(_) => {
                 return Err(in_handle(RC_ATTRIBUTES, 1));
             }
         };

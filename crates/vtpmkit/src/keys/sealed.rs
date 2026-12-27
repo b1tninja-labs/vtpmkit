@@ -68,7 +68,7 @@ impl Keys {
         end(parameters)?;
         let object = self.object(handle).ok_or(RC_REFERENCE_H0)?;
         let alg = match object.kind {
-            Kind::Storage(_) | Kind::Signing { .. } | Kind::Agreement(_) => ALG_ECC,
+            Kind::Storage(..) | Kind::Signing { .. } | Kind::Agreement(_) => ALG_ECC,
             Kind::Hmac(_) | Kind::Sealed => ALG_KEYEDHASH,
             // A public key never gets this far: it has no authorization.
             Kind::External(_) | Kind::Sequence(_) => return Err(in_handle(RC_TYPE, 1)),
@@ -83,7 +83,7 @@ impl Keys {
         if object.qualified_name != name_of(&[&parent.qualified_name, &object.name]) {
             return Err(not_parent);
         }
-        let Kind::Storage(seed) = &parent.kind else {
+        let Kind::Storage(seed, _) = &parent.kind else {
             return Err(not_parent);
         };
         let Secrets {

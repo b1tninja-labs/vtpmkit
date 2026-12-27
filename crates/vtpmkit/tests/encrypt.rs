@@ -3,7 +3,7 @@
 //! Two clients drive the device. `tpmkit`'s own session code starts bound sessions and encrypts and decrypts for them.
 //! The other, below, also does what `tpmkit` does not: policy sessions, a password next to an encrypting session, and
 //! deliberately wrong keys. It takes `KDFa`, CFB and XOR from `tpmkit`, never from the device. Nothing is a result about any
-//! other TPM.
+//! other TPM. Salted sessions are at the end.
 
 use aes::Aes128;
 use aes::cipher::{BlockEncrypt, KeyInit};
@@ -991,9 +991,12 @@ fn a_bind_that_names_nothing_usable_is_refused() {
         let got = open(&mut device, START, &[NULL, bind], &parameters);
         assert_eq!(got, Err(expected), "{bind:#x}");
     }
-    // A salt key is not taken, and is what is answered for first.
-    let got = open(&mut device, START, &[handles[0], INDEX], &parameters);
+    // A tpmKey that names no object is what is answered for first.
+    let got = open(&mut device, START, &[OWNER, INDEX], &parameters);
     assert_eq!(got, Err(0x184));
+    // One that does, with no salt, is answered for after bind.
+    let got = open(&mut device, START, &[handles[0], INDEX], &parameters);
+    assert_eq!(got, Err(0x28B));
 }
 
 #[test]
@@ -2251,4 +2254,503 @@ fn a_shared_secret_crosses_only_encrypted() {
         );
         assert_eq!(got.map(|_| ()), Err(0x982));
     }
+}
+
+// Salted sessions (Part 1 19.6, C.6 and 11.4.10.3). The caller's side is made here: ECDH by `ring`, `KDFe` over `sha2`
+// and `KDFa` over `ring`'s HMAC, each from the formula in Part 1, and nothing of the derivation from the device.
+
+/// `fixedTPM`, `fixedParent`, `sensitiveDataOrigin`, `userWithAuth`, `noDA` and `decrypt`.
+const AGREEMENT: u32 = 0x0002_0472;
+
+/// `KDFe` for 256 bits (Part 1 11.4.10.3, equations (9) and (11)).
+fn salt_kdfe(z: &[u8], party_u: &[u8], party_v: &[u8]) -> Vec<u8> {
+    hash(&[&[0, 0, 0, 1], z, b"SECRET\0", party_u, party_v])
+}
+
+/// `sessionKey` (Part 1 19.6, equation (18)): `KDFa` of `authValue || salt`, one block.
+fn session_key(auth: &[u8], salt: &[u8], nonce_tpm: &[u8], nonce_caller: &[u8]) -> Vec<u8> {
+    let bits = 256u32.to_be_bytes();
+    mac(
+        &[auth, salt].concat(),
+        &[&[0, 0, 0, 1], b"ATH\0", nonce_tpm, nonce_caller, &bits],
+    )
+}
+
+/// The salt and the `encryptedSalt` for the key whose `TPMT_PUBLIC` this is.
+fn salt_for(public: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    salt_with(public, 0)
+}
+
+/// The same, leaving `left_out` octets off the front of the ephemeral `x`, which have to be zeros for the point to
+/// stay the same one.
+fn salt_with(public: &[u8], left_out: usize) -> (Vec<u8>, Vec<u8>) {
+    use ring::agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral};
+    use ring::rand::SystemRandom;
+
+    let tail = &public[public.len() - 68..];
+    let (x, y) = (&tail[2..34], &tail[36..]);
+    let private = EphemeralPrivateKey::generate(&ECDH_P256, &SystemRandom::new()).unwrap();
+    let ours = private.compute_public_key().unwrap().as_ref().to_vec();
+    let theirs = UnparsedPublicKey::new(&ECDH_P256, [&[4][..], x, y].concat());
+    let z = agree_ephemeral(private, &theirs, <[u8]>::to_vec).unwrap();
+    let sent = &ours[1 + left_out..33];
+    let encrypted = [sized(sent), sized(&ours[33..])].concat();
+    (salt_kdfe(&z, sent, x), encrypted)
+}
+
+fn salted_parameters(encrypted: &[u8], session_type: u8, kind: u8) -> Vec<u8> {
+    [
+        sized(&[0x5A; 16]),
+        sized(encrypted),
+        vec![session_type],
+        symmetric_octets(kind),
+        words(&[0x000B]),
+    ]
+    .concat()
+}
+
+/// A loaded or persistent key that a salt can be sent to: its handle and `TPMT_PUBLIC`.
+struct SaltKey {
+    handle: u32,
+    public: Vec<u8>,
+}
+
+fn salt_key(device: &mut Device, handle: u32) -> SaltKey {
+    let (_, reply) = open(device, READ_PUBLIC, &[handle], &[]).unwrap();
+    SaltKey {
+        handle,
+        public: split(&reply).0.to_vec(),
+    }
+}
+
+fn agreement_template(scheme: &[u16]) -> Vec<u8> {
+    let mut template = words(&[0x0023, 0x000B]);
+    template.extend_from_slice(&AGREEMENT.to_be_bytes());
+    template.extend(words(&[0, 0x0010]));
+    template.extend(words(scheme));
+    template.extend(words(&[0x0003, 0x0010, 0, 0]));
+    template
+}
+
+/// A primary key-agreement key, with the scheme ECDH or none.
+fn agreement_key(device: &mut Device, scheme: &[u16]) -> SaltKey {
+    let parameters = creation(&[], &[], &agreement_template(scheme));
+    let mut uses = [Use::Pw(&[])];
+    let reply = run(
+        device,
+        CREATE_PRIMARY,
+        &[OWNER],
+        &[],
+        &mut uses,
+        &parameters,
+    )
+    .unwrap();
+    salt_key(device, reply.handles[0])
+}
+
+fn storage_key(device: &mut Device) -> SaltKey {
+    let (handle, _) = storage(device);
+    salt_key(device, handle)
+}
+
+/// Starts a salted session, bound if `bind` names an entity, whose `authValue` is then `auth`.
+fn salted(
+    device: &mut Device,
+    key: &SaltKey,
+    bind: u32,
+    auth: &[u8],
+    session_type: u8,
+    kind: u8,
+) -> Session {
+    let (salt, encrypted) = salt_for(&key.public);
+    let parameters = salted_parameters(&encrypted, session_type, kind);
+    let (handles, reply) = open(device, START, &[key.handle, bind], &parameters).unwrap();
+    let nonce_tpm = split(&reply).0.to_vec();
+    let key = session_key(auth, &salt, &nonce_tpm, &[0x5A; 16]);
+    Session {
+        handle: handles[0],
+        nonce_tpm,
+        nonce_caller: vec![0x5A; 16],
+        key,
+        kind,
+        count: 0,
+    }
+}
+
+fn contains(all: &[u8], part: &[u8]) -> bool {
+    all.windows(part.len()).any(|w| w == part)
+}
+
+/// Creates a primary signing key with `new` as its password through `session`, which authorizes the owner (who has
+/// `owner` as its `authValue`, in the HMAC key unless the session is bound to it), and signs with the key.
+fn creates_with_a_secret(
+    device: &mut Device,
+    session: &mut Session,
+    owner_key: &[u8],
+    owner: &[u8],
+) {
+    let new = b"a new password that must not travel"[..32].to_vec();
+    let mut template = words(&[0x0023, 0x000B]);
+    template.extend_from_slice(&SIGNING.to_be_bytes());
+    template.extend(words(&[0, 0x0010, 0x0018, 0x000B, 0x0003, 0x0010, 0, 0]));
+    let parameters = creation(&new, &[], &template);
+    let mut uses = [Use::Auth {
+        session,
+        attributes: CONTINUE | DECRYPT | ENCRYPT,
+        key: owner_key,
+        value: owner,
+    }];
+    let name = owner_name();
+    let names: [&[u8]; 1] = [&name];
+    let reply = run(
+        device,
+        CREATE_PRIMARY,
+        &[OWNER],
+        &names,
+        &mut uses,
+        &parameters,
+    )
+    .unwrap();
+    assert!(!contains(&reply.sent, &new[..8]));
+    assert_ne!(reply.received, reply.parameters);
+    let made = reply.handles[0];
+    let got = with_password(device, SIGN, &[made], &new, &sign_parameters());
+    assert!(got.is_ok(), "{got:?}");
+    open(device, FLUSH, &[], &made.to_be_bytes()).unwrap();
+}
+
+#[test]
+fn a_salted_session_sends_a_new_keys_auth_value_secretly() {
+    for kind in [CFB, XOR] {
+        for which in 0..3 {
+            let mut device = started();
+            let key = match which {
+                0 => storage_key(&mut device),
+                1 => agreement_key(&mut device, &[0x0010]),
+                _ => agreement_key(&mut device, &[0x0019, 0x000B]),
+            };
+            // Neither a binding nor the owner's authValue: the salt is all there is to the key.
+            let mut session = salted(&mut device, &key, NULL, &[], 0x00, kind);
+            creates_with_a_secret(&mut device, &mut session, &[], &[]);
+            // And again, on the nonces that the first use left.
+            creates_with_a_secret(&mut device, &mut session, &[], &[]);
+        }
+    }
+}
+
+#[test]
+fn a_salted_and_bound_session_takes_both_into_its_key() {
+    for kind in [CFB, XOR] {
+        let mut device = started();
+        change_auth(&mut device, OWNER, &[], b"owner-password");
+        let template = agreement_template(&[0x0010]);
+        let parameters = creation(&[], &[], &template);
+        let mut uses = [Use::Pw(b"owner-password")];
+        let reply = run(
+            &mut device,
+            CREATE_PRIMARY,
+            &[OWNER],
+            &[],
+            &mut uses,
+            &parameters,
+        )
+        .unwrap();
+        let key = salt_key(&mut device, reply.handles[0]);
+        // Bound to the entity it authorizes: the authValue is left out of the HMAC key.
+        let auth = b"owner-password";
+        let mut session = salted(&mut device, &key, OWNER, auth, 0x00, kind);
+        creates_with_a_secret(&mut device, &mut session, &[], auth);
+        // Salted and not bound: it is in.
+        let mut session = salted(&mut device, &key, NULL, &[], 0x00, kind);
+        creates_with_a_secret(&mut device, &mut session, auth, auth);
+        // Bound to another entity, whose authValue is empty: in, too.
+        let mut session = salted(&mut device, &key, 0, &[], 0x00, kind);
+        creates_with_a_secret(&mut device, &mut session, auth, auth);
+    }
+}
+
+/// The digest of a policy of one assertion, its command code and what it names.
+fn one_assertion(assertion: &[u8]) -> Vec<u8> {
+    hash(&[&[0; 32], assertion])
+}
+
+#[test]
+fn a_salted_policy_session_uses_its_session_key() {
+    let unseal_only = [POLICY_COMMAND_CODE.to_be_bytes(), UNSEAL.to_be_bytes()].concat();
+    let with_value = POLICY_AUTH_VALUE.to_be_bytes().to_vec();
+    for kind in [CFB, XOR] {
+        for (assertion, asks) in [(&unseal_only, false), (&with_value, true)] {
+            for bound in [false, true] {
+                let mut device = started();
+                let (parent, _) = storage(&mut device);
+                let policy = one_assertion(assertion);
+                let object = sealed_object(&mut device, parent, SEALED, b"pin", &policy);
+                let key = salt_key(&mut device, parent);
+                let (bind, auth): (u32, &[u8]) = if bound {
+                    (object.handle, b"pin")
+                } else {
+                    (NULL, &[])
+                };
+                let mut session = salted(&mut device, &key, bind, auth, 0x01, kind);
+                let code = if asks {
+                    POLICY_AUTH_VALUE
+                } else {
+                    POLICY_COMMAND_CODE
+                };
+                open(&mut device, code, &[session.handle], &assertion[4..]).unwrap();
+                // A policy session is never bound, so the authValue is in the HMAC key whenever it is asked for.
+                let in_key: &[u8] = if asks { b"pin" } else { &[] };
+                let mut uses = [Use::Auth {
+                    session: &mut session,
+                    attributes: CONTINUE | ENCRYPT,
+                    key: in_key,
+                    value: b"pin",
+                }];
+                let names: [&[u8]; 1] = [&object.name];
+                let handles = [object.handle];
+                let reply = run(&mut device, UNSEAL, &handles, &names, &mut uses, &[]).unwrap();
+                assert_eq!(reply.parameters, sized(DATA));
+                assert!(!contains(&reply.received, &DATA[..8]));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_session_that_only_encrypts_is_salted_with_a_loaded_or_persistent_key() {
+    let mut device = started();
+    let (parent, _) = storage(&mut device);
+    // A storage key that is a child, whose private key comes out of its private area.
+    let mut template = words(&[0x0023, 0x000B]);
+    template.extend_from_slice(&0x0003_0472_u32.to_be_bytes());
+    template.extend(words(&[
+        0, 0x0006, 128, 0x0043, 0x0010, 0x0003, 0x0010, 0, 0,
+    ]));
+    let agreement = agreement_template(&[0x0010]);
+    let mut children = Vec::new();
+    for template in [template, agreement] {
+        let parameters = creation(&[], &[], &template);
+        let mut uses = [Use::Pw(b"parent")];
+        let made = run(&mut device, CREATE, &[parent], &[], &mut uses, &parameters).unwrap();
+        let (private, rest) = split(&made.parameters);
+        let child = load(&mut device, parent, private, split(rest).0);
+        children.push(child.handle);
+    }
+    let persistent = 0x8100_0001_u32;
+    with_password(
+        &mut device,
+        EVICT,
+        &[OWNER, parent],
+        &[],
+        &persistent.to_be_bytes(),
+    )
+    .unwrap();
+    for handle in [children[0], children[1], persistent] {
+        let key = salt_key(&mut device, handle);
+        let mut session = salted(&mut device, &key, NULL, &[], 0x00, CFB);
+        let mut uses = [extra(&mut session, CONTINUE | ENCRYPT)];
+        let reply = run(&mut device, RANDOM, &[], &[], &mut uses, &words(&[32])).unwrap();
+        assert_ne!(reply.received, reply.parameters, "{handle:#x}");
+        // The response HMAC has been checked; and the device's octets are under the key made here.
+        open(&mut device, FLUSH, &[], &session.handle.to_be_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn a_salt_that_is_not_the_one_sent_fails_the_first_authorization() {
+    let mut device = started();
+    let key = agreement_key(&mut device, &[0x0010]);
+    define(&mut device, INDEX, PROTECTED_INDEX, b"right");
+    let exempt = primary(&mut device, SIGNING, b"pin", &[]);
+    let index = index_name(&mut device, INDEX);
+    let cases: [(u32, &[u8], &[u8], u32); 2] = [
+        (exempt.0, &exempt.1, b"pin", 0x9A2),
+        (INDEX, &index, b"right", 0x98E),
+    ];
+    for (entity, name, auth, expected) in cases {
+        let (handles, number, parameters) = if entity == INDEX {
+            ([INDEX, INDEX].to_vec(), NV_WRITE, write_parameters(b"data"))
+        } else {
+            ([entity].to_vec(), SIGN, sign_parameters())
+        };
+        let names = vec![name; handles.len()];
+        // The wrong salt, and no salt at all: the HMAC may not then be left out either.
+        for (wrong, key_of_authorization) in [(vec![1; 32], auth), (Vec::new(), &[][..])] {
+            let mut session = salted(&mut device, &key, NULL, &[], 0x00, CFB);
+            session.key = wrong;
+            let mut uses = [Use::Auth {
+                session: &mut session,
+                attributes: CONTINUE,
+                key: key_of_authorization,
+                value: auth,
+            }];
+            let got = run(
+                &mut device,
+                number,
+                &handles,
+                &names,
+                &mut uses,
+                &parameters,
+            );
+            assert_eq!(got.map(|_| ()), Err(expected));
+            open(&mut device, FLUSH, &[], &session.handle.to_be_bytes()).unwrap();
+        }
+    }
+    assert_eq!(counter(&mut device), 2);
+}
+
+#[test]
+fn a_salt_or_salt_key_that_will_not_do_is_refused() {
+    let mut device = started();
+    let key = agreement_key(&mut device, &[0x0010]);
+    let (_, good) = salt_for(&key.public);
+    let x = split(&good).0.to_vec();
+    let y = split(split(&good).1).0.to_vec();
+    let mut off = y.clone();
+    off[31] ^= 1;
+    let point = |x: &[u8], y: &[u8]| [sized(x), sized(y)].concat();
+    let values = [
+        Vec::new(),
+        point(&x, &off),
+        // Not below the field prime.
+        point(&[0xFF; 32], &y),
+        // Not a point: too long a coordinate, one coordinate, an octet short.
+        point(&[&[0][..], &x].concat(), &y[1..]),
+        sized(&x),
+        good[..good.len() - 1].to_vec(),
+    ];
+    for encrypted in values {
+        let parameters = salted_parameters(&encrypted, 0, 0);
+        let got = open(&mut device, START, &[key.handle, NULL], &parameters);
+        assert_eq!(got, Err(0x2C4), "{encrypted:?}");
+    }
+    let parameters = salted_parameters(&[1; 69], 0, 0);
+    let got = open(&mut device, START, &[key.handle, NULL], &parameters);
+    assert_eq!(got, Err(0x2D5));
+    // A salt with no key to take it.
+    let parameters = salted_parameters(&good, 0, 0);
+    let got = open(&mut device, START, &[NULL, NULL], &parameters);
+    assert_eq!(got, Err(0x2C4));
+
+    // A signing key has no decrypt attribute.
+    let (signing, _) = primary(&mut device, SIGNING, &[], &[]);
+    let signing = salt_key(&mut device, signing);
+    let (_, encrypted) = salt_for(&signing.public);
+    let parameters = salted_parameters(&encrypted, 0, 0);
+    let got = open(&mut device, START, &[signing.handle, NULL], &parameters);
+    assert_eq!(got, Err(0x182));
+    // An empty salt is said before that, and a short nonce before either.
+    let empty = salted_parameters(&[], 0, 0);
+    let got = open(&mut device, START, &[signing.handle, NULL], &empty);
+    assert_eq!(got, Err(0x2C4));
+    let short = [sized(&[0; 15]), empty[18..].to_vec()].concat();
+    let got = open(&mut device, START, &[signing.handle, NULL], &short);
+    assert_eq!(got, Err(0x1D5));
+
+    // Its public part, loaded on its own.
+    let mut area = signing.public.clone();
+    area[4..8].copy_from_slice(&0x0004_0440u32.to_be_bytes());
+    open(&mut device, FLUSH, &[], &signing.handle.to_be_bytes()).unwrap();
+    let load = [sized(&[]), sized(&area), NULL.to_be_bytes().to_vec()].concat();
+    let public_only = open(&mut device, LOAD_EXTERNAL, &[], &load).unwrap().0[0];
+    let got = open(&mut device, START, &[public_only, NULL], &parameters);
+    assert_eq!(got, Err(0x18B));
+
+    // Not an asymmetric key: a hash sequence, and below a sealed object.
+    let sequence = words(&[0, 0x000B]);
+    let sequence = open(&mut device, HASH_START, &[], &sequence).unwrap().0[0];
+    let got = open(&mut device, START, &[sequence, NULL], &parameters);
+    assert_eq!(got, Err(0x19C));
+    open(&mut device, FLUSH, &[], &sequence.to_be_bytes()).unwrap();
+
+    // A handle that names no object is answered for before bind and the parameters.
+    for (handle, expected) in [
+        (OWNER, 0x184),
+        (INDEX, 0x184),
+        (0x8000_0002, 0x910),
+        (0x8100_0000, 0x18B),
+    ] {
+        for bind in [NULL, 0x8100_0000] {
+            let got = open(&mut device, START, &[handle, bind], &empty);
+            assert_eq!(got, Err(expected), "{handle:#x}");
+        }
+    }
+    // With a salt key that will do, bind is looked at.
+    let got = open(&mut device, START, &[key.handle, 0x8100_0000], &parameters);
+    assert_eq!(got, Err(0x28B));
+
+    // None of that took a session slot.
+    for _ in 0..3 {
+        salted(&mut device, &key, NULL, &[], 0x00, CFB);
+    }
+}
+
+#[test]
+fn a_sealed_object_is_no_salt_key_and_every_cut_or_changed_start_is_answered() {
+    let mut device = started();
+    let (parent, _) = storage(&mut device);
+    let sealed = sealed_object(&mut device, parent, SEALED, b"old", &[]);
+    let key = salt_key(&mut device, parent);
+    let (_, encrypted) = salt_for(&key.public);
+    let parameters = salted_parameters(&encrypted, 0, 0);
+    let got = open(&mut device, START, &[sealed.handle, NULL], &parameters);
+    assert_eq!(got, Err(0x19C));
+
+    let good = command_octets(START, &[parent, NULL], &[], &parameters);
+    for n in 6..good.len() {
+        let mut cut = good[..n].to_vec();
+        cut[2..6].copy_from_slice(&u32::try_from(n).unwrap().to_be_bytes());
+        assert_ne!(device.execute(&cut)[6..10], [0; 4], "{n}");
+    }
+    for n in 0..good.len() {
+        for flip in [0x01, 0x80, 0xFF] {
+            let mut changed = good.clone();
+            changed[n] ^= flip;
+            let reply = device.execute(&changed);
+            assert!(reply.len() >= 10);
+            // A session that did start is flushed, so that the slots are not what answers.
+            if reply.len() > 14 && reply[6..10] == [0; 4] {
+                let session: [u8; 4] = reply[10..14].try_into().unwrap();
+                open(&mut device, FLUSH, &[], &session).ok();
+            }
+        }
+    }
+}
+
+/// One ephemeral point in 256 has an `x` that begins with a zero octet, which may then be left out. `KDFe` takes `x` as
+/// it was sent, and an octet after the point is refused also where the whole is no longer than a point can be.
+#[test]
+fn a_coordinate_may_leave_out_its_leading_zero() {
+    let mut device = started();
+    let key = agreement_key(&mut device, &[0x0010]);
+    let (salt, encrypted) = loop {
+        // `salt_with` drops the octet whatever it is; it is looked at here, in the whole point.
+        let (salt, encrypted) = salt_with(&key.public, 1);
+        let x = split(&encrypted).0;
+        // With the zero put back the point is on the curve, which it is by chance in no other case.
+        let padded = [sized(&[&[0][..], x].concat()), split(&encrypted).1.to_vec()].concat();
+        let parameters = salted_parameters(&padded, 0, 0);
+        if let Ok((handles, _)) = open(&mut device, START, &[key.handle, NULL], &parameters) {
+            open(&mut device, FLUSH, &[], &handles[0].to_be_bytes()).unwrap();
+            break (salt, encrypted);
+        }
+    };
+    let over = [encrypted.clone(), vec![0]].concat();
+    assert_eq!(over.len(), 68);
+    let parameters = salted_parameters(&over, 0, 0);
+    let got = open(&mut device, START, &[key.handle, NULL], &parameters);
+    assert_eq!(got, Err(0x2C4));
+    let parameters = salted_parameters(&encrypted, 0, CFB);
+    let (handles, reply) = open(&mut device, START, &[key.handle, NULL], &parameters).unwrap();
+    let nonce_tpm = split(&reply).0.to_vec();
+    let mut session = Session {
+        handle: handles[0],
+        key: session_key(&[], &salt, &nonce_tpm, &[0x5A; 16]),
+        nonce_tpm,
+        nonce_caller: vec![0x5A; 16],
+        kind: CFB,
+        count: 0,
+    };
+    let mut uses = [extra(&mut session, CONTINUE | ENCRYPT)];
+    run(&mut device, RANDOM, &[], &[], &mut uses, &words(&[32])).unwrap();
 }

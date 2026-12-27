@@ -1,4 +1,4 @@
-//! `TPM2_ECDH_KeyGen` and `TPM2_ECDH_ZGen`, on the curve P-256.
+//! `TPM2_ECDH_KeyGen`, `TPM2_ECDH_ZGen` and the salt of a session, on the curve P-256.
 //!
 //! Basis: Library Rev 01.59 Part 3 14.4 and 14.5 with their detailed actions; Part 1 C.7.2 and C.7.3; Part 2 Tables 178
 //! and 179 (`TPMS_ECC_POINT`, `TPM2B_ECC_POINT`); Part 4 code `CryptEccPointMultiply` and `s_commandAttributes`.
@@ -10,16 +10,22 @@
 //!
 //! `KeyGen` needs no authorization and takes any loaded ECC key, whatever its attributes, as Part 3 14.4 and Part 1
 //! C.7.2 have it: only the public point is used. The ephemeral private key is random and is not kept.
+//!
+//! The salt of `TPM2_StartAuthSession` (Part 1 C.6.1, C.6.2 and 11.4.10.3; Part 3 11.1 with its actions; Part 4 code
+//! `CryptSecretDecrypt`): `encryptedSalt` is the caller's ephemeral point, a `TPMS_ECC_POINT`, and the salt is
+//! `KDFe(nameAlg of tpmKey, Z, "SECRET", x of that point, x of tpmKey, 256)`. The key needs `decrypt` and nothing else,
+//! so a storage parent serves as well as a key-agreement key, whatever scheme that names (the code ignores the scheme of
+//! an ECC key, though the text of 11.1 names OAEP or null). No authorization is asked and nothing of `Z` is returned.
 
 use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
 use p256::{EncodedPoint, PublicKey, SecretKey};
 
 use super::{Keys, Kind, Output};
 use crate::codes::{
-    RC_ATTRIBUTES, RC_ECC_POINT, RC_FAILURE, RC_INSUFFICIENT, RC_KEY, RC_REFERENCE_H0, RC_SIZE,
-    in_handle, in_parameter,
+    RC_ATTRIBUTES, RC_ECC_POINT, RC_FAILURE, RC_HANDLE, RC_INSUFFICIENT, RC_KEY, RC_REFERENCE_H0,
+    RC_SIZE, RC_VALUE, in_handle, in_parameter,
 };
-use crate::crypto::{DIGEST, random};
+use crate::crypto::{DIGEST, kdfe, random};
 use crate::wire::{buffer, end, push_buffer, take};
 
 /// The coordinates of a point.
@@ -53,7 +59,11 @@ fn push_point(out: &mut Vec<u8>, (x, y): &Coordinates) {
 
 /// One `TPM2B_ECC_PARAMETER` of a point, whose leading zeros may have been left out.
 fn coordinate(from: &mut &[u8]) -> Option<[u8; DIGEST]> {
-    let octets = buffer(from)?;
+    padded(buffer(from)?)
+}
+
+/// A coordinate with its leading zeros, if it is not too long.
+fn padded(octets: &[u8]) -> Option<[u8; DIGEST]> {
     let mut out = [0; DIGEST];
     let at = DIGEST.checked_sub(octets.len())?;
     out.get_mut(at..)?.copy_from_slice(octets);
@@ -98,7 +108,7 @@ impl Keys {
         let key = match &object.kind {
             Kind::Agreement(key) => key,
             // Restricted, or without `decrypt`.
-            Kind::Storage(_) | Kind::Signing { .. } => return Err(in_handle(RC_ATTRIBUTES, 1)),
+            Kind::Storage(..) | Kind::Signing { .. } => return Err(in_handle(RC_ATTRIBUTES, 1)),
             // Not an ECC key.
             _ => return Err(in_handle(RC_KEY, 1)),
         };
@@ -121,7 +131,7 @@ impl Keys {
         let object = self.object(handle).ok_or(RC_REFERENCE_H0)?;
         let ecc = matches!(
             object.kind,
-            Kind::Storage(_) | Kind::Signing { .. } | Kind::Agreement(_) | Kind::External(_)
+            Kind::Storage(..) | Kind::Signing { .. } | Kind::Agreement(_) | Kind::External(_)
         );
         let theirs = ecc.then(|| public_point(&object.public)).flatten();
         let theirs = theirs.ok_or(in_handle(RC_KEY, 1))?;
@@ -133,6 +143,36 @@ impl Keys {
             &coordinates(&ours.public_key()).ok_or(RC_FAILURE)?,
         );
         Ok(out)
+    }
+
+    /// The salt that `encrypted`, the `encryptedSalt` of `TPM2_StartAuthSession`, holds for `tpmKey`, which `handle`
+    /// names. The checks are in the order of the Part 3 11.1 actions.
+    pub(crate) fn salt(&self, handle: u32, encrypted: &[u8]) -> Result<[u8; DIGEST], u32> {
+        let object = self.object(handle).ok_or(RC_REFERENCE_H0)?;
+        // Every way that the salt is not to be had from the point is said alike.
+        let bad = in_parameter(RC_VALUE, 2);
+        let key = match &object.kind {
+            // Not an asymmetric key.
+            Kind::Hmac(_) | Kind::Sealed | Kind::Sequence(_) => {
+                return Err(in_handle(RC_KEY, 1));
+            }
+            _ if encrypted.is_empty() => return Err(bad),
+            // Only the public part is loaded.
+            Kind::External(_) => return Err(in_handle(RC_HANDLE, 1)),
+            Kind::Signing { .. } => return Err(in_handle(RC_ATTRIBUTES, 1)),
+            Kind::Storage(_, key) | Kind::Agreement(key) => key,
+        };
+        let mut from = encrypted;
+        let x = buffer(&mut from).ok_or(bad)?;
+        let y = buffer(&mut from).ok_or(bad)?;
+        if !from.is_empty() {
+            return Err(bad);
+        }
+        let theirs = padded(x).zip(padded(y)).and_then(on_curve).ok_or(bad)?;
+        let (z, _) = multiply(key, &theirs).ok_or(RC_FAILURE)?;
+        let (ours, _) = coordinates(&key.public_key()).ok_or(RC_FAILURE)?;
+        // PartyUInfo is the octets as they were sent (Part 4 code), PartyVInfo those of the public area.
+        Ok(kdfe(&z, &[b"SECRET\0", x, &ours]))
     }
 }
 

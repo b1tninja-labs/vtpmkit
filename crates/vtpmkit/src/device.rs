@@ -18,7 +18,8 @@
 //! - Part 3 28.5 (`TPM2_EvictControl`, in `keys.rs`): "persistent" is for the life of the process; nothing is written to
 //!   disk. The platform's physical presence is not asked.
 //! - Part 3 12.3 and 20.1 (`TPM2_LoadExternal` of a public key, `TPM2_VerifySignature`, in `keys/external.rs`).
-//! - Part 3 14.4 and 14.5 (`TPM2_ECDH_KeyGen`, `TPM2_ECDH_ZGen`, in `keys/ecdh.rs`).
+//! - Part 3 14.4 and 14.5 (`TPM2_ECDH_KeyGen`, `TPM2_ECDH_ZGen`, in `keys/ecdh.rs`), and there the salt of a session
+//!   (Part 1 C.6 and 11.4.10.3).
 //! - Part 3 31.11, 31.12 and 31.14 (the NV locks, in `nv.rs`).
 //! - Part 3 23.2, 23.4 and 23.16 (`TPM2_PolicySecret`, `TPM2_PolicyAuthorize`, in `session.rs`).
 //! - Part 3 10.2 to 10.4 (self tests, in `selftest.rs`), 16.2 and 30.3 (`TPM2_StirRandom`, `TestParms`, in
@@ -31,9 +32,9 @@
 //!
 //! Gaps against those clauses, all deliberate for now:
 //!
-//! - Sessions are unsalted and SHA-256 only; they may be bound, and may encrypt parameters with AES-128-CFB or XOR (see
-//!   `session.rs` and `param.rs`). There is no audit session, so a command with no handle to authorize and no parameter
-//!   to encrypt refuses a sessions tag with `TPM_RC_AUTH_CONTEXT`.
+//! - Sessions are SHA-256 only; they may be bound, salted with an ECC P-256 decryption key (not RSA or a symmetric
+//!   key), and may encrypt parameters with AES-128-CFB or XOR (see `session.rs` and `param.rs`). There is no audit
+//!   session, so a command with no handle to authorize and no parameter to encrypt refuses a sessions tag with `TPM_RC_AUTH_CONTEXT`.
 //! - The only policy assertions are `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`,
 //!   `PolicyOR`, `PolicySecret` and `PolicyAuthorize`, and only a signing key, a key-agreement key or a sealed data
 //!   object can have an `authPolicy`: storage parents, NV indexes, PCRs and the hierarchies take no policy.
@@ -302,12 +303,17 @@ impl Device {
             let octets = command.get(at..).and_then(<[u8]>::first_chunk);
             octets.map(|o| u32::from_be_bytes(*o))
         };
-        // The first handle is answered for first.
+        // The first handle is answered for first, so bind is looked at only if tpmKey names what it may.
         let bind = match (handle(0), handle(4)) {
-            (Some(RH_NULL), Some(bind)) if bind != RH_NULL => Some(self.bind_entity(bind)?),
+            (Some(key), Some(bind))
+                if bind != RH_NULL
+                    && (key == RH_NULL || self.keys.object_entity(key, 1).is_ok()) =>
+            {
+                Some(self.bind_entity(bind)?)
+            }
             _ => None,
         };
-        self.sessions.start(command, bind.as_ref())
+        self.sessions.start(command, bind.as_ref(), &self.keys)
     }
 
     /// The entity of a `bind` handle (`TPMI_DH_ENTITY`), the second handle.

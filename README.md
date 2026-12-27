@@ -7,9 +7,9 @@ It implements fifty-nine commands: `TPM2_Startup` and `Shutdown`; `TPM2_GetCapab
 commands, PCR banks and properties, ECC curves and the TPM properties of things it has; `TPM2_SelfTest`,
 `IncrementalSelfTest` and `GetTestResult` (software known-answer tests, run only when asked), `TestParms` and
 `StirRandom` (mixed into what `GetRandom` returns); `TPM2_PCR_Read`, `PCR_Extend`, `PCR_Event` and `PCR_Reset` on
-SHA-256 and SHA-384 banks; unsalted HMAC, policy and trial sessions (`TPM2_StartAuthSession`, `TPM2_FlushContext`), bound
-to an entity or not, with parameter encryption (AES-128-CFB or XOR; there is no salted session, since the device has no
-key to decrypt a salt with, and no audit session);
+SHA-256 and SHA-384 banks; HMAC, policy and trial sessions (`TPM2_StartAuthSession`, `TPM2_FlushContext`), bound
+to an entity or not, salted with an ECC P-256 storage parent or decryption key or not (no RSA or symmetric salt), with
+parameter encryption (AES-128-CFB or XOR; there is no audit session);
 `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR`, `PolicyRestart` and
 `PolicyGetDigest`;
 `TPM2_PolicySecret` (no expiration: there is no clock, so no ticket) and `PolicyAuthorize`;

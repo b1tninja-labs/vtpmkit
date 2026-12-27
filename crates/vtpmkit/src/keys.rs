@@ -107,7 +107,7 @@ impl Keys {
             user_with_auth: true,
             hierarchy,
             guard: Guard::Exempt,
-            kind: agreement(&private).unwrap(),
+            kind: Kind::Agreement(ecdh_key(&private).unwrap()),
         })
         .unwrap()
     }
@@ -158,8 +158,8 @@ struct Secrets {
 }
 
 enum Kind {
-    /// The `seedValue` that protects this parent's children.
-    Storage([u8; DIGEST]),
+    /// The `seedValue` that protects this parent's children, and its private key, which recovers the salt of a session.
+    Storage([u8; DIGEST], Box<SecretKey>),
     Signing {
         key: Box<SigningKey>,
         /// The key's public area names a scheme, so `inScheme` need not.
@@ -384,10 +384,10 @@ fn key_pair(private: &[u8]) -> Option<(SigningKey, [u8; DIGEST], [u8; DIGEST])> 
     Some((key, x, y))
 }
 
-/// The key-agreement key of a private scalar that `key_pair` has taken.
-fn agreement(private: &[u8]) -> Result<Kind, u32> {
+/// The ECDH key of a private scalar that `key_pair` has taken.
+fn ecdh_key(private: &[u8]) -> Result<Box<SecretKey>, u32> {
     let key = SecretKey::from_slice(private).map_err(|_| RC_FAILURE)?;
-    Ok(Kind::Agreement(Box::new(key)))
+    Ok(Box::new(key))
 }
 
 /// The parameters that `TPM2_Create` and `TPM2_CreatePrimary` share.
@@ -585,7 +585,7 @@ impl Object {
     /// having only its public part, has none either (Part 3 28.5).
     fn persistent_copy(&self) -> Option<Self> {
         let kind = match &self.kind {
-            Kind::Storage(seed) => Kind::Storage(*seed),
+            Kind::Storage(seed, key) => Kind::Storage(*seed, key.clone()),
             Kind::Hmac(key) => Kind::Hmac(*key),
             Kind::Sealed => Kind::Sealed,
             Kind::Agreement(key) => Kind::Agreement(key.clone()),
@@ -837,9 +837,10 @@ impl Keys {
                 })
                 .ok_or(RC_FAILURE)?;
             let kind = if wanted.public.shape == Shape::Storage {
-                Kind::Storage(kdfa(&owner.seed, "vtpm seedValue", &template, &[])?)
+                let seed_value = kdfa(&owner.seed, "vtpm seedValue", &template, &[])?;
+                Kind::Storage(seed_value, ecdh_key(&private)?)
             } else if wanted.public.shape == Shape::Agreement {
-                agreement(&private)?
+                Kind::Agreement(ecdh_key(&private)?)
             } else {
                 Kind::Signing {
                     key: Box::new(key),
@@ -876,7 +877,7 @@ impl Keys {
     pub(crate) fn create(&mut self, parent: u32, parameters: &[u8]) -> Result<Output, u32> {
         let owner = self.owner()?;
         let parent = self.object(parent).ok_or(RC_REFERENCE_H0)?;
-        let Kind::Storage(seed) = &parent.kind else {
+        let Kind::Storage(seed, _) = &parent.kind else {
             return Err(in_handle(RC_TYPE, 1));
         };
         let wanted = creation(parameters)?;
@@ -931,7 +932,7 @@ impl Keys {
 
     pub(crate) fn load(&mut self, parent: u32, mut parameters: &[u8]) -> Result<Output, u32> {
         let parent = self.object(parent).ok_or(RC_REFERENCE_H0)?;
-        let Kind::Storage(seed) = &parent.kind else {
+        let Kind::Storage(seed, _) = &parent.kind else {
             return Err(in_handle(RC_TYPE, 1));
         };
         let wrapped = buffer(&mut parameters).ok_or(in_parameter(RC_INSUFFICIENT, 1))?;
@@ -976,9 +977,10 @@ impl Keys {
                 return Err(binding);
             }
             if area.shape == Shape::Storage {
-                Kind::Storage(seed_value.try_into().map_err(|_| binding)?)
+                let seed_value = seed_value.try_into().map_err(|_| binding)?;
+                Kind::Storage(seed_value, ecdh_key(&private)?)
             } else if area.shape == Shape::Agreement {
-                agreement(&private)?
+                Kind::Agreement(ecdh_key(&private)?)
             } else {
                 Kind::Signing {
                     key: Box::new(key),
@@ -1267,7 +1269,7 @@ mod tests {
                 user_with_auth: true,
                 hierarchy: RH_OWNER,
                 guard: Guard::Exempt,
-                kind: Kind::Storage(seed),
+                kind: Kind::Storage(seed, ecdh_key(&[1; DIGEST]).unwrap()),
             })
             .unwrap();
         // A sealed object's public area too: its data has to be what unique says, and 1 to 128 octets.

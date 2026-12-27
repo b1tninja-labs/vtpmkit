@@ -1,4 +1,4 @@
-//! Authorization: the password session, and HMAC and policy sessions, unbound or bound, that are unsalted; with them
+//! Authorization: the password session, and HMAC and policy sessions, unbound or bound, salted or not; with them
 //! parameter encryption (`param.rs`).
 //!
 //! Basis: Library Rev 01.59 Part 1 18.7 and 18.8 (`cpHash`, `rpHash`), 19.6 (nonces, the HMAC, its omission with an empty
@@ -28,8 +28,11 @@
 //!
 //! A wrong `authValue`, as a password or in an HMAC, is counted by `da.rs` for what it protects.
 //!
-//! A session started with a `bind` entity has `sessionKey = KDFa(SHA-256, authValue, "ATH", nonceTPM, nonceCaller)`,
-//! also for an empty `authValue` (Part 1 19.6.10). An HMAC session then leaves the `authValue` out of the HMAC key when
+//! A session started with a `bind` entity or a salt has
+//! `sessionKey = KDFa(SHA-256, authValue || salt, "ATH", nonceTPM, nonceCaller)` (Part 1 19.6, equations (18), (23) and
+//! (25)), the `authValue` being that of the `bind` entity; either part may be empty, and a key is made also for an empty
+//! `authValue` without salt. The salt is recovered from `encryptedSalt` with the ECC P-256 decryption key `tpmKey`
+//! (`keys/ecdh.rs`). An HMAC session then leaves the `authValue` out of the HMAC key when
 //! it authorizes the entity whose Name and `authValue` are, at that command, those it was bound to; a change of either
 //! (`TPM2_HierarchyChangeAuth`, the first write of an NV index) ends that. A policy session is never bound and takes the
 //! `authValue` only if its policy asks. A session bound to an entity under dictionary attack protection is under it in
@@ -43,7 +46,7 @@
 //! or not. An unbound session that authorizes nothing, or an entity without a password, has an empty `sessionValue`: its
 //! encryption hides nothing from who sees the nonces. Audit sessions are not implemented.
 //!
-//! Salted sessions are not implemented: they need a decryption key, which the device does not have.
+//! A salt from an RSA or symmetric key is not implemented: the device has no such key.
 //!
 //! The counter is that of `pcr.rs`: a change to PCR 16 or 21 to 23 does not advance it, so a session outlives one even
 //! when its policy covers that PCR (Part 1 17.9, PTP 1.05 Table 6).
@@ -81,6 +84,8 @@ const DECRYPT: u8 = 0x20;
 const ENCRYPT: u8 = 0x40;
 /// The sessions that a command may have (Part 3 5.5).
 const MOST_SESSIONS: usize = 3;
+/// The longest `TPM2B_ENCRYPTED_SECRET` for the keys here: a `TPMS_ECC_POINT` of P-256 (Part 2 `TPMU_ENCRYPTED_SECRET`).
+const MOST_SECRET: usize = 2 * (2 + DIGEST);
 /// The longest `pcrDigest`: a `TPM2B_DIGEST` holds the largest digest implemented, SHA-384.
 const MOST_DIGEST: usize = 48;
 /// The longest `TPM2B_NAME`: an algorithm and the largest digest.
@@ -99,7 +104,7 @@ struct Session {
     nonce_tpm: Vec<u8>,
     /// Nothing for an HMAC session.
     policy: Option<Policy>,
-    /// `sessionKey`: empty for an unbound session.
+    /// `sessionKey`: empty for an unbound, unsalted session.
     key: Vec<u8>,
     /// The entity an HMAC session is bound to.
     bound: Option<Bound>,
@@ -905,17 +910,21 @@ impl Sessions {
         Ok(out)
     }
 
-    /// `TPM2_StartAuthSession` for an unsalted HMAC, policy or trial session with SHA-256. `bind` is the entity that the
-    /// second handle names, if it names one. Returns the response's handle and `nonceTPM`.
+    /// `TPM2_StartAuthSession` for an HMAC, policy or trial session with SHA-256, salted if `tpmKey`, the first handle,
+    /// names a key of `keys`. `bind` is the entity that the second handle names, if it names one. Returns the response's
+    /// handle and `nonceTPM`.
     pub(crate) fn start(
         &mut self,
         mut command: &[u8],
         bind: Option<&Entity>,
+        keys: &Keys,
     ) -> Result<Vec<u8>, u32> {
-        // tpmKey: salted sessions are not implemented, so only the null handle is taken.
         let tpm_key = take(&mut command).map(u32::from_be_bytes);
-        if tpm_key.ok_or(in_handle(RC_INSUFFICIENT, 1))? != RH_NULL {
-            return Err(in_handle(RC_VALUE, 1));
+        let tpm_key = tpm_key.ok_or(in_handle(RC_INSUFFICIENT, 1))?;
+        let tpm_key = (tpm_key != RH_NULL).then_some(tpm_key);
+        // What names no object is said before anything else (Part 3 5.4).
+        if let Some(handle) = tpm_key {
+            keys.object_entity(handle, 1)?;
         }
         let bind_handle = take(&mut command).map(u32::from_be_bytes);
         if bind_handle.ok_or(in_handle(RC_INSUFFICIENT, 2))? != RH_NULL && bind.is_none() {
@@ -927,10 +936,7 @@ impl Sessions {
         if !(LEAST_NONCE..=DIGEST).contains(&caller.len()) {
             return Err(in_parameter(RC_SIZE, 1));
         }
-        // encryptedSalt is empty when tpmKey is the null handle.
-        if u16::from_be_bytes(take(&mut command).ok_or(in_parameter(RC_INSUFFICIENT, 2))?) != 0 {
-            return Err(in_parameter(RC_VALUE, 2));
-        }
+        let encrypted = parameter(&mut command, MOST_SECRET, 2)?;
         let [kind] = take(&mut command).ok_or(in_parameter(RC_INSUFFICIENT, 3))?;
         let (first, policy) = match kind {
             SE_HMAC => (HMAC_SESSION_FIRST, None),
@@ -950,12 +956,21 @@ impl Sessions {
             return Err(in_parameter(RC_HASH, 5));
         }
         end(command)?;
+        let salt = match tpm_key {
+            Some(handle) => Some(keys.salt(handle, encrypted)?),
+            // encryptedSalt is empty when tpmKey is the null handle.
+            None if encrypted.is_empty() => None,
+            None => return Err(in_parameter(RC_VALUE, 2)),
+        };
 
         let nonce = nonce(caller.len())?;
-        // Made also for an empty authValue (Part 1 19.6.10).
-        let key = match bind {
-            Some(entity) => kdfa::<DIGEST>(trimmed(&entity.auth), "ATH", &nonce, caller)?.to_vec(),
-            None => Vec::new(),
+        // Made for a bind entity also when its authValue is empty (Part 1 19.6.10).
+        let key = if bind.is_none() && salt.is_none() {
+            Vec::new()
+        } else {
+            let auth = bind.map_or(&[][..], |entity| trimmed(&entity.auth));
+            let secret = [auth, salt.as_ref().map_or(&[][..], |s| s)].concat();
+            kdfa::<DIGEST>(&secret, "ATH", &nonce, caller)?.to_vec()
         };
         let (handle, session) = (first..)
             .zip(self.slots.iter_mut())
