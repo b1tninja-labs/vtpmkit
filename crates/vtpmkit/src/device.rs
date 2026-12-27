@@ -12,6 +12,7 @@
 //! - Part 3 24.6 to 24.8 (`TPM2_Clear`, `ClearControl`, `HierarchyChangeAuth`, in `hierarchy.rs`).
 //! - Part 3 17.4 to 17.7 (hash and event sequences, in `sequence.rs`; no HMAC sequences).
 //! - Part 3 12.4 (`TPM2_ReadPublic`, in `keys.rs`) and 16.1 (`TPM2_GetRandom`).
+//! - Part 3 12.3 and 20.1 (`TPM2_LoadExternal` of a public key, `TPM2_VerifySignature`, in `keys/external.rs`).
 //! - Part 2 Tables 23, 101, 113 and 119 for layouts; values are in `codes.rs`.
 //!
 //! Gaps against those clauses, all deliberate for now:
@@ -36,16 +37,16 @@ use crate::capability::{self, Loaded};
 use crate::codes::{
     CC_CLEAR, CC_CLEAR_CONTROL, CC_CREATE, CC_CREATE_PRIMARY, CC_EVENT_SEQUENCE_COMPLETE,
     CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_HASH, CC_HASH_SEQUENCE_START,
-    CC_HIERARCHY_CHANGE_AUTH, CC_LOAD, CC_NV_DEFINE_SPACE, CC_NV_EXTEND, CC_NV_INCREMENT,
-    CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE, CC_PCR_EVENT,
-    CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_COMMAND_CODE,
-    CC_POLICY_GET_DIGEST, CC_POLICY_OR, CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART,
-    CC_READ_PUBLIC, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN, CC_SIGN,
-    CC_START_AUTH_SESSION, CC_STARTUP, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_FAIL,
-    RC_AUTH_MISSING, RC_BAD_AUTH, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_DISABLED,
-    RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_LOCKOUT, RH_NULL, RH_OWNER,
-    RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle,
-    in_parameter, in_session,
+    CC_HIERARCHY_CHANGE_AUTH, CC_LOAD, CC_LOAD_EXTERNAL, CC_NV_DEFINE_SPACE, CC_NV_EXTEND,
+    CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE,
+    CC_NV_WRITE, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE,
+    CC_POLICY_COMMAND_CODE, CC_POLICY_GET_DIGEST, CC_POLICY_OR, CC_POLICY_PASSWORD, CC_POLICY_PCR,
+    CC_POLICY_RESTART, CC_READ_PUBLIC, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN,
+    CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, CC_VERIFY_SIGNATURE, HT_SESSIONS, HT_TRANSIENT,
+    RC_AUTH_CONTEXT, RC_AUTH_FAIL, RC_AUTH_MISSING, RC_AUTH_UNAVAILABLE, RC_BAD_AUTH, RC_BAD_TAG,
+    RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_DISABLED, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS,
+    RC_VALUE, RH_LOCKOUT, RH_NULL, RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND,
+    ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle, in_parameter, in_session,
 };
 use crate::commands;
 use crate::crypto::random;
@@ -152,6 +153,8 @@ impl Device {
             CC_FLUSH_CONTEXT => self.flush(rest),
             CC_NV_READ_PUBLIC => self.nv.read_public(rest),
             CC_READ_PUBLIC => self.keys.read_public(rest),
+            CC_LOAD_EXTERNAL => self.keys.load_external(rest),
+            CC_VERIFY_SIGNATURE => self.keys.verify_signature(rest),
             CC_GET_RANDOM => get_random(rest),
             CC_HASH => hash::command(&mut self.keys, rest),
             CC_HASH_SEQUENCE_START => sequence::start(&mut self.keys, rest),
@@ -242,6 +245,10 @@ impl Device {
         };
         if tag != ST_SESSIONS {
             return Err(RC_AUTH_MISSING);
+        }
+        // A public key on its own has no authorization of any kind (Part 4 `IsAuthValueAvailable`).
+        if self.keys.is_public_only(handle) {
+            return Err(RC_AUTH_UNAVAILABLE);
         }
         let counter = self.pcrs.update_counter();
         let entities: Vec<Entity> = std::iter::once(entity).chain(sequence).collect();

@@ -1,5 +1,5 @@
-//! ECC P-256 keys under the owner hierarchy: `TPM2_CreatePrimary`, `TPM2_Create`, `TPM2_Load`, `TPM2_ReadPublic` and
-//! `TPM2_Sign`.
+//! ECC P-256 keys. The device's own are under the owner hierarchy: `TPM2_CreatePrimary`, `TPM2_Create`, `TPM2_Load`, `TPM2_ReadPublic` and
+//! `TPM2_Sign`. A caller's public key, and verification, are in `external.rs`.
 //!
 //! Basis: Library Rev 01.59 Part 3 12.1, 12.2, 20.2 and 24.1; Part 1 22.2 to 22.5 (the private area), 26.5 (Qualified
 //! Name), 27.8 (creation data); Part 2 `TPMT_PUBLIC`, `TPMA_OBJECT`, `TPMS_CREATION_DATA`, `TPMT_TK_CREATION`.
@@ -14,7 +14,7 @@
 
 use hmac::Mac;
 use p256::ecdsa::signature::hazmat::PrehashSigner;
-use p256::ecdsa::{Signature, SigningKey};
+use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 
 use crate::codes::{
     ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_NULL, ALG_SHA256, ECC_NIST_P256, HT_PERSISTENT,
@@ -31,6 +31,8 @@ use crate::wire::{buffer, end, push_buffer, take};
 
 /// Objects that can be loaded at once: the profile's minimum (PTP 1.05 4.1, `TPM_PT_HR_TRANSIENT_MIN`).
 const SLOTS: usize = 3;
+
+mod external;
 
 const FIXED_TPM: u32 = 1 << 1;
 const FIXED_PARENT: u32 = 1 << 4;
@@ -80,6 +82,8 @@ struct Object {
     /// Empty, or the digest that a policy session has to hold.
     policy: Vec<u8>,
     user_with_auth: bool,
+    /// The hierarchy whose proof a ticket about this object takes; `TPM_RH_NULL` for none.
+    hierarchy: u32,
     kind: Kind,
 }
 
@@ -91,6 +95,8 @@ enum Kind {
         /// The key's public area names a scheme, so `inScheme` need not.
         schemed: bool,
     },
+    /// A public key that `TPM2_LoadExternal` brought, with no private part.
+    External(Box<VerifyingKey>),
     /// A hash or event sequence, which has no public area and an empty Name.
     Sequence(Box<Sequence>),
 }
@@ -421,6 +427,7 @@ impl Keys {
             auth: auth.to_vec(),
             policy: Vec::new(),
             user_with_auth: true,
+            hierarchy: RH_NULL,
             kind: Kind::Sequence(Box::new(sequence)),
         })
     }
@@ -539,6 +546,7 @@ impl Keys {
             auth: wanted.auth.to_vec(),
             policy: wanted.public.policy.to_vec(),
             user_with_auth: wanted.public.user_with_auth,
+            hierarchy: RH_OWNER,
             kind,
         })?;
         Ok(Output {
@@ -617,6 +625,7 @@ impl Keys {
             }
         };
         let qualified_name = name_of(&[&parent.qualified_name, &name]);
+        let hierarchy = parent.hierarchy;
         let mut out = Vec::new();
         push_buffer(&mut out, &name);
         let handle = self.load_into_slot(Object {
@@ -626,6 +635,7 @@ impl Keys {
             auth,
             policy: area.policy.to_vec(),
             user_with_auth: area.user_with_auth,
+            hierarchy,
             kind,
         })?;
         Ok(Output {
@@ -697,14 +707,14 @@ impl Keys {
         })
     }
 
-    /// `TPM2_Clear` (Part 3 24.6): every object goes, all being in the storage hierarchy, with that hierarchy's seed and
+    /// `TPM2_Clear` (Part 3 24.6): the objects of the storage and endorsement hierarchies go, with the storage seed and
     /// proof and the endorsement proof. New ones are made on first use. The platform proof stays.
     pub(crate) fn clear(&mut self) {
-        // Every object here is in the owner hierarchy. A sequence is in none and stays (Part 3 24.6).
+        // An external key of the platform or null hierarchy stays, and so does a sequence, which is in none.
         for slot in &mut self.slots {
             if slot
                 .as_ref()
-                .is_some_and(|object| !matches!(object.kind, Kind::Sequence(_)))
+                .is_some_and(|object| matches!(object.hierarchy, RH_OWNER | RH_ENDORSEMENT))
             {
                 *slot = None;
             }
