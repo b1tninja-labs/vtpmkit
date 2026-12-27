@@ -28,11 +28,11 @@ use crate::keys::{Entity, trimmed};
 use crate::wire::{buffer, end, push_buffer, take};
 
 /// Indexes that can be defined at once.
-const INDEXES: usize = 8;
+pub(crate) const INDEXES: usize = 8;
 /// The largest data area, over the profile's minimum of 1600 (PTP 1.05, `TPM_PT_NV_INDEX_MAX`).
-const LARGEST: u16 = 2048;
+pub(crate) const LARGEST: u16 = 2048;
 /// The most octets one write or read moves.
-const BUFFER: usize = 1024;
+pub(crate) const BUFFER: usize = 1024;
 
 const OWNERWRITE: u32 = 1 << 1;
 const AUTHWRITE: u32 = 1 << 2;
@@ -152,6 +152,12 @@ impl Nv {
     /// The handles of the defined indexes, in no particular order.
     pub(crate) fn handles(&self) -> Vec<u32> {
         self.indexes.iter().map(|i| i.handle).collect()
+    }
+
+    /// How many of the defined indexes are counters.
+    pub(crate) fn counters(&self) -> usize {
+        let counter = |i: &&Index| i.attributes & TYPE == COUNTER;
+        self.indexes.iter().filter(counter).count()
     }
 
     /// Part 3 5.4: each handle has to be of a kind the command takes and name something. This is answered before

@@ -796,18 +796,18 @@ fn the_permanent_attributes_say_what_is_set() {
     let code = CommandCode::CLEAR_CONTROL;
     run(&mut device, code, &[PLATFORM], b"", &[1]).unwrap();
     assert_eq!(property(&mut device, PERMANENT), 1 | 1 << 2 | 1 << 8);
-    // The five come in tag order, and end the list.
-    let p = [6u32, PERMANENT, 100].map(u32::to_be_bytes).concat();
+    // Those of dictionary attack protection are together, in tag order.
+    let p = [6u32, 0x20E, 4].map(u32::to_be_bytes).concat();
     let reply = plain(&mut device, CommandCode::GET_CAPABILITY, &[], &p).unwrap();
     let mut r = Reader::new(&reply.parameters);
-    assert_eq!(r.u8().unwrap(), 0);
-    assert_eq!((r.u32().unwrap(), r.u32().unwrap()), (6, 5));
-    let tags: Vec<u32> = (0..5)
+    assert_eq!(r.u8().unwrap(), 1);
+    assert_eq!((r.u32().unwrap(), r.u32().unwrap()), (6, 4));
+    let tags: Vec<u32> = (0..4)
         .map(|_| {
             let tag = r.u32().unwrap();
             r.u32().unwrap();
             tag
         })
         .collect();
-    assert_eq!(tags, [PERMANENT, COUNTER, MAX_TRIES, INTERVAL, RECOVERY]);
+    assert_eq!(tags, [COUNTER, MAX_TRIES, INTERVAL, RECOVERY]);
 }

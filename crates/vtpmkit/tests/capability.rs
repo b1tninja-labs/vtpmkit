@@ -15,7 +15,7 @@ use vtpmkit::Device;
 const OWNER: u32 = 0x4000_0001;
 
 /// Every command the device implements, as `TPM_CAP_COMMANDS` names it. A new command needs its `TPMA_CC` here.
-const COMMANDS: [u32; 50] = [
+const COMMANDS: [u32; 55] = [
     0x0440_0120, // EvictControl
     0x0440_0122, // NV_UndefineSpace
     0x02C0_0126, // Clear
@@ -34,8 +34,11 @@ const COMMANDS: [u32; 50] = [
     0x0240_013C, // PCR_Event
     0x0240_013D, // PCR_Reset
     0x0300_013E, // SequenceComplete
+    0x0040_0142, // IncrementalSelfTest
+    0x0040_0143, // SelfTest
     0x0040_0144, // Startup
     0x0040_0145, // Shutdown
+    0x0040_0146, // StirRandom
     0x0400_014E, // NV_Read
     0x0440_014F, // NV_ReadLock
     0x0400_0151, // PolicySecret
@@ -57,6 +60,7 @@ const COMMANDS: [u32; 50] = [
     0x0200_0177, // VerifySignature
     0x0000_017A, // GetCapability
     0x0000_017B, // GetRandom
+    0x0000_017C, // GetTestResult
     0x0000_017D, // Hash
     0x0000_017E, // PCR_Read
     0x0200_017F, // PolicyPCR
@@ -65,6 +69,7 @@ const COMMANDS: [u32; 50] = [
     0x0540_0185, // EventSequenceComplete
     0x1000_0186, // HashSequenceStart
     0x0200_0189, // PolicyGetDigest
+    0x0000_018A, // TestParms
     0x0200_018C, // PolicyPassword
 ];
 
@@ -171,14 +176,14 @@ fn the_commands_are_listed_with_their_attributes() {
     let mut device = started();
     assert_eq!(commands(&mut device, 0, 1000), (false, COMMANDS.to_vec()));
     // From a command code, or the next one above it.
-    for first in [0x144, 0x13F] {
+    for first in [0x142, 0x13F] {
         assert_eq!(
             commands(&mut device, first, 2),
             (true, COMMANDS[18..20].to_vec()),
             "{first:#x}"
         );
     }
-    assert_eq!(commands(&mut device, 0x18C, 1), (false, vec![COMMANDS[49]]));
+    assert_eq!(commands(&mut device, 0x18C, 1), (false, vec![COMMANDS[54]]));
     assert_eq!(commands(&mut device, 0x18D, 9), (false, Vec::new()));
     assert_eq!(commands(&mut device, 0, 0), (true, Vec::new()));
 }
@@ -366,9 +371,146 @@ fn a_handle_type_or_capability_that_does_not_exist_here_is_refused() {
         assert_eq!(refused.base_name(), Some("TPM_RC_HANDLE"), "{kind:#x}");
         assert_eq!(refused.decode(), parameter(0x0B, 2), "{kind:#x}");
     }
-    // PP and audit commands, PCR properties, curves, policies, ACT, and past them.
-    for capability in [3, 4, 7, 8, 9, 10, 11, 0x100] {
+    // PP and audit commands, policies, ACT, and past them.
+    for capability in [3, 4, 9, 10, 11, 0x100] {
         let refused = ask(&mut device, capability, 0, 1).unwrap_err();
         assert_eq!(refused.decode(), parameter(4, 1), "{capability}");
     }
+}
+
+fn properties(device: &mut Device, first: u32) -> Vec<(u32, u32)> {
+    let entry = |r: &mut Reader<'_>| (r.u32().unwrap(), r.u32().unwrap());
+    let (more, found) = list(device, Capability::TPM_PROPERTIES, first, 100, entry);
+    assert!(!more);
+    found
+}
+
+#[test]
+fn the_fixed_properties_are_the_limits_of_this_device() {
+    let number = |text: &str| text.parse::<u32>().unwrap();
+    let major = number(env!("CARGO_PKG_VERSION_MAJOR"));
+    let firmware = major << 16 | number(env!("CARGO_PKG_VERSION_MINOR"));
+    let commands = u32::try_from(COMMANDS.len()).unwrap();
+    // Tag numbers as the Part 4 defines give them.
+    let expected = [
+        (0x10B, firmware),
+        (0x10C, number(env!("CARGO_PKG_VERSION_PATCH"))),
+        (0x10D, 1024), // INPUT_BUFFER
+        (0x10E, 3),    // HR_TRANSIENT_MIN
+        (0x10F, 7),    // HR_PERSISTENT_MIN
+        (0x110, 3),    // HR_LOADED_MIN
+        (0x111, 3),    // ACTIVE_SESSIONS_MAX
+        (0x112, 24),   // PCR_COUNT
+        (0x113, 3),    // PCR_SELECT_MIN
+        (0x116, 8),    // NV_COUNTERS_MAX
+        (0x117, 2048), // NV_INDEX_MAX
+        (0x120, 48),   // MAX_DIGEST
+        (0x129, commands),
+        (0x12A, commands),
+        (0x12B, 0),    // VENDOR_COMMANDS
+        (0x12C, 1024), // NV_BUFFER_MAX
+        (0x12D, 0),    // MODES
+    ];
+    assert_eq!(properties(&mut started(), 0x10A), expected);
+}
+
+fn variable(device: &mut Device) -> Vec<(u32, u32)> {
+    properties(device, 0x200)
+}
+
+fn value(device: &mut Device, tag: u32) -> u32 {
+    let found = variable(device);
+    found.iter().find(|(t, _)| *t == tag).unwrap().1
+}
+
+#[test]
+fn the_variable_properties_count_what_is_there() {
+    let mut device = started();
+    let tags: Vec<u32> = variable(&mut device).iter().map(|(tag, _)| *tag).collect();
+    let expected = [
+        0x200, 0x201, 0x202, 0x203, 0x204, 0x205, 0x206, 0x207, 0x208, 0x209,
+    ];
+    assert_eq!(tags[..10], expected);
+    assert_eq!(
+        tags[10..],
+        [0x20A, 0x20D, 0x20E, 0x20F, 0x210, 0x211, 0x212]
+    );
+    let counts = |device: &mut Device| {
+        [
+            0x202, 0x203, 0x204, 0x205, 0x206, 0x207, 0x208, 0x209, 0x20A,
+        ]
+        .map(|t| value(device, t))
+    };
+    assert_eq!(counts(&mut device), [0, 0, 3, 0, 3, 3, 0, 7, 0]);
+    assert_eq!(value(&mut device, 0x20D), 1);
+    assert_eq!(value(&mut device, 0x212), 0);
+
+    start_session(&mut device, SessionType::HMAC);
+    let object = create_primary(&mut device);
+    let mut evict = object.to_be_bytes().to_vec();
+    evict.extend_from_slice(&0x8100_0001_u32.to_be_bytes());
+    let persistent = 0x8100_0001_u32.to_be_bytes();
+    let code = CommandCode::EVICT_CONTROL;
+    exchange(&mut device, code, &[OWNER, object], true, &persistent).unwrap();
+    // An ordinary index and a counter (TPM_NT 1 in bits 4 to 7).
+    for (handle, kind) in [(0x0100_0001_u32, 0), (0x0100_0002, 0x10)] {
+        let mut p = vec![0, 0, 0, 14];
+        p.extend_from_slice(&handle.to_be_bytes());
+        p.extend_from_slice(&[0, 0x0B, 0, 0x02, 0, 0x02 | kind, 0, 0, 0, 8]);
+        let code = CommandCode::NV_DEFINE_SPACE;
+        exchange(&mut device, code, &[OWNER], true, &p).unwrap();
+    }
+    assert_eq!(counts(&mut device), [2, 1, 2, 1, 2, 2, 1, 6, 1]);
+}
+
+/// `TPMA_STARTUP_CLEAR`: the four enables, and `orderly` in bit 31.
+#[test]
+fn a_startup_says_whether_a_shutdown_came_before_it() {
+    let mut device = started();
+    assert_eq!(value(&mut device, 0x201), 0xF);
+    let clear = StartupType::CLEAR.0.to_be_bytes();
+    for orderly in [true, false] {
+        if orderly {
+            exchange(&mut device, CommandCode::SHUTDOWN, &[], false, &clear).unwrap();
+        }
+        device.tpm_init();
+        exchange(&mut device, CommandCode::STARTUP, &[], false, &clear).unwrap();
+        let expected = if orderly { 0x8000_000F } else { 0xF };
+        assert_eq!(value(&mut device, 0x201), expected);
+    }
+}
+
+#[test]
+fn the_pcr_properties_are_those_of_locality_0() {
+    let mut device = started();
+    let entry = |r: &mut Reader<'_>| {
+        let tag = r.u32().unwrap();
+        assert_eq!(r.u8().unwrap(), 3);
+        (tag, r.bytes(3).unwrap().to_vec())
+    };
+    let ask = |device: &mut Device, first, count| {
+        list(device, Capability::PCR_PROPERTIES, first, count, entry)
+    };
+    let expected = vec![
+        (0x00, vec![0xFF, 0xFF, 0]), // SAVE: 0 to 15
+        (0x02, vec![0, 0, 0x81]),    // RESET_L0: 16 and 23
+        (0x11, vec![0, 0, 0xE1]),    // NO_INCREMENT: 16 and 21 to 23
+        (0x12, vec![0, 0, 0]),       // DRTM_RESET: none
+    ];
+    assert_eq!(ask(&mut device, 0, 100), (false, expected.clone()));
+    // A property that is not listed gives the next one.
+    assert_eq!(ask(&mut device, 1, 1), (true, expected[1..2].to_vec()));
+    assert_eq!(ask(&mut device, 0x13, 9), (false, Vec::new()));
+}
+
+#[test]
+fn the_one_curve_is_p256() {
+    let mut device = started();
+    let curve = |r: &mut Reader<'_>| r.u16().unwrap();
+    let mut ask = |first, count| list(&mut device, Capability::ECC_CURVES, first, count, curve);
+    assert_eq!(ask(0, 100), (false, vec![3]));
+    assert_eq!(ask(3, 1), (false, vec![3]));
+    assert_eq!(ask(0, 0), (true, Vec::new()));
+    assert_eq!(ask(4, 9), (false, Vec::new()));
+    assert_eq!(ask(0x1_0000, 9), (false, Vec::new()));
 }

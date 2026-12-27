@@ -49,9 +49,9 @@ use crate::sequence::{self, Sequence};
 use crate::wire::{buffer, end, push_buffer, take};
 
 /// Objects that can be loaded at once: the profile's minimum (PTP 1.05 4.1, `TPM_PT_HR_TRANSIENT_MIN`).
-const SLOTS: usize = 3;
+pub(crate) const SLOTS: usize = 3;
 /// Objects that can be persistent at once: the profile's minimum (PTP 1.05 4.1, `TPM_PT_HR_PERSISTENT_MIN`).
-const PERSISTENT: usize = 7;
+pub(crate) const PERSISTENT: usize = 7;
 
 mod external;
 
@@ -280,7 +280,7 @@ const fn guard(attributes: u32) -> Guard {
 }
 
 /// The `TPMT_KEYEDHASH_SCHEME` of a key that only signs, in parameter `n`: HMAC with SHA-256, the only hash taken.
-fn keyed_hash_scheme(from: &mut &[u8], n: u32) -> Result<(), u32> {
+pub(crate) fn keyed_hash_scheme(from: &mut &[u8], n: u32) -> Result<(), u32> {
     let bad = |code| in_parameter(code, n);
     let mut word = || {
         take(from)

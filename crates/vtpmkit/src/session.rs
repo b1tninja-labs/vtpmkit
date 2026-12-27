@@ -51,7 +51,7 @@ use crate::pcr::Pcrs;
 use crate::wire::{end, push_buffer, take, take_slice};
 
 /// Sessions that can be loaded at once: the profile's minimum (PTP 1.05 4.1, `TPM_PT_HR_LOADED_MIN`).
-const SLOTS: usize = 3;
+pub(crate) const SLOTS: usize = 3;
 /// The least `nonceCaller` that `TPM2_StartAuthSession` takes (Part 3 11.1).
 const LEAST_NONCE: usize = 16;
 const CONTINUE: u8 = 0x01;

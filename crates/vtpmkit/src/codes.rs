@@ -58,7 +58,14 @@ pub(crate) const CC_SEQUENCE_UPDATE: u32 = 0x0000_015C;
 pub(crate) const CC_EVENT_SEQUENCE_COMPLETE: u32 = 0x0000_0185;
 pub(crate) const CC_HASH_SEQUENCE_START: u32 = 0x0000_0186;
 
+pub(crate) const CC_INCREMENTAL_SELF_TEST: u32 = 0x0000_0142;
+pub(crate) const CC_SELF_TEST: u32 = 0x0000_0143;
+pub(crate) const CC_STIR_RANDOM: u32 = 0x0000_0146;
+pub(crate) const CC_GET_TEST_RESULT: u32 = 0x0000_017C;
+pub(crate) const CC_TEST_PARMS: u32 = 0x0000_018A;
+
 pub(crate) const RC_SUCCESS: u32 = 0x000;
+pub(crate) const RC_NEEDS_TEST: u32 = 0x153;
 pub(crate) const RC_BAD_TAG: u32 = 0x01E;
 // Format zero: `RC_VER1 + n`, and `RC_WARN + n` for the warnings.
 pub(crate) const RC_INITIALIZE: u32 = 0x100;
@@ -126,6 +133,8 @@ pub(crate) const CAP_HANDLES: u32 = 0x0000_0001;
 pub(crate) const CAP_COMMANDS: u32 = 0x0000_0002;
 pub(crate) const CAP_PCRS: u32 = 0x0000_0005;
 pub(crate) const CAP_TPM_PROPERTIES: u32 = 0x0000_0006;
+pub(crate) const CAP_PCR_PROPERTIES: u32 = 0x0000_0007;
+pub(crate) const CAP_ECC_CURVES: u32 = 0x0000_0008;
 pub(crate) const ALG_SHA256: u16 = 0x000B;
 pub(crate) const ALG_SHA384: u16 = 0x000C;
 pub(crate) const ALG_HMAC: u16 = 0x0005;
