@@ -16,6 +16,7 @@
 //! - Part 3 28.5 (`TPM2_EvictControl`, in `keys.rs`): "persistent" is for the life of the process; nothing is written to
 //!   disk. The platform's physical presence is not asked.
 //! - Part 3 12.3 and 20.1 (`TPM2_LoadExternal` of a public key, `TPM2_VerifySignature`, in `keys/external.rs`).
+//! - Part 3 31.11, 31.12 and 31.14 (the NV locks, in `nv.rs`).
 //! - Part 2 Tables 23, 101, 113 and 119 for layouts; values are in `codes.rs`.
 //!
 //! Gaps against those clauses, all deliberate for now:
@@ -45,11 +46,12 @@ use crate::codes::{
     CC_DICTIONARY_ATTACK_PARAMETERS, CC_EVENT_SEQUENCE_COMPLETE, CC_EVICT_CONTROL,
     CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_HASH, CC_HASH_SEQUENCE_START,
     CC_HIERARCHY_CHANGE_AUTH, CC_LOAD, CC_LOAD_EXTERNAL, CC_NV_DEFINE_SPACE, CC_NV_EXTEND,
-    CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE,
-    CC_NV_WRITE, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE,
-    CC_POLICY_COMMAND_CODE, CC_POLICY_GET_DIGEST, CC_POLICY_OR, CC_POLICY_PASSWORD, CC_POLICY_PCR,
-    CC_POLICY_RESTART, CC_READ_PUBLIC, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN,
-    CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, CC_VERIFY_SIGNATURE, HT_SESSIONS, HT_TRANSIENT,
+    CC_NV_GLOBAL_WRITE_LOCK, CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_LOCK, CC_NV_READ_PUBLIC,
+    CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE, CC_NV_WRITE_LOCK, CC_PCR_EVENT,
+    CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_COMMAND_CODE,
+    CC_POLICY_GET_DIGEST, CC_POLICY_OR, CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART,
+    CC_READ_PUBLIC, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN, CC_SIGN,
+    CC_START_AUTH_SESSION, CC_STARTUP, CC_VERIFY_SIGNATURE, HT_SESSIONS, HT_TRANSIENT,
     RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_AUTH_UNAVAILABLE, RC_BAD_TAG, RC_COMMAND_CODE,
     RC_COMMAND_SIZE, RC_DISABLED, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_LOCKOUT,
     RH_NULL, RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR,
@@ -112,7 +114,8 @@ impl Device {
     /// the counter (TPM Restart); otherwise only `Startup(CLEAR)` is accepted (TPM Reset). Loaded objects and sessions
     /// never survive. Persistent objects, NV indexes, the owner hierarchy's seed and proof, ownerAuth, lockoutAuth,
     /// `TPM2_ClearControl`'s flag and the dictionary attack counter and settings always do; platformAuth only through a
-    /// Resume. Nothing is written to disk.
+    /// Resume. An NV index loses its read lock, and a write lock not held for good, at a Reset or Restart; with
+    /// `CLEAR_STCLEAR` it is then unwritten, and an orderly one at a Reset. Nothing is written to disk.
     pub fn tpm_init(&mut self) {
         self.started = false;
     }
@@ -238,6 +241,12 @@ impl Device {
             self.sessions
                 .authorize(&mut rest, code, &entities, counter, &mut self.da)?;
         let output = self.run_authorized(code, handle, index, rest)?;
+        // An orderly index's data is part of what Shutdown saved (Part 3 9.4).
+        if matches!(code, CC_NV_WRITE | CC_NV_SET_BITS | CC_NV_EXTEND) && self.nv.is_orderly(index)
+        {
+            self.saved = None;
+            self.da.void_shutdown();
+        }
         if matches!(code, CC_CLEAR | CC_HIERARCHY_CHANGE_AUTH) {
             if let Some(first) = authorizations.first_mut() {
                 first.rekey(self.hierarchies.auth(handle));
@@ -263,8 +272,11 @@ impl Device {
     fn named(&mut self, tag: u16, code: u32, handle: u32, rest: &mut &[u8]) -> Result<Named, u32> {
         let access = match code {
             CC_NV_UNDEFINE_SPACE => Some(Access::Undefine),
-            CC_NV_WRITE | CC_NV_INCREMENT | CC_NV_SET_BITS | CC_NV_EXTEND => Some(Access::Write),
+            CC_NV_WRITE | CC_NV_INCREMENT | CC_NV_SET_BITS | CC_NV_EXTEND | CC_NV_WRITE_LOCK => {
+                Some(Access::Write)
+            }
             CC_NV_READ => Some(Access::Read),
+            CC_NV_READ_LOCK => Some(Access::ReadLock),
             _ => None,
         };
         // The second handle of a command that has one.
@@ -321,7 +333,9 @@ impl Device {
                 entity.name.extend(self.keys.object_entity(index, 2)?.name);
                 entity
             }
-            (CC_NV_DEFINE_SPACE, _) => self.hierarchies.entity(handle, &[RH_OWNER, RH_PLATFORM])?,
+            (CC_NV_DEFINE_SPACE | CC_NV_GLOBAL_WRITE_LOCK, _) => {
+                self.hierarchies.entity(handle, &[RH_OWNER, RH_PLATFORM])?
+            }
             (CC_HIERARCHY_CHANGE_AUTH, _) => self
                 .hierarchies
                 .entity(handle, &[RH_OWNER, RH_PLATFORM, RH_LOCKOUT])?,
@@ -390,26 +404,14 @@ impl Device {
                 self.da.set_parameters(rest)?;
                 Output::default()
             }
-            CC_NV_WRITE => {
-                self.nv.write(index, rest)?;
-                Output::default()
-            }
-            CC_NV_INCREMENT => {
-                self.nv.increment(index, rest)?;
-                Output::default()
-            }
-            CC_NV_SET_BITS => {
-                self.nv.set_bits(index, rest)?;
-                Output::default()
-            }
-            CC_NV_EXTEND => {
-                self.nv.extend(index, rest)?;
-                Output::default()
-            }
-            CC_NV_READ => Output {
-                handle: None,
-                parameters: self.nv.read(index, rest)?,
-            },
+            CC_NV_WRITE
+            | CC_NV_INCREMENT
+            | CC_NV_SET_BITS
+            | CC_NV_EXTEND
+            | CC_NV_READ
+            | CC_NV_WRITE_LOCK
+            | CC_NV_READ_LOCK
+            | CC_NV_GLOBAL_WRITE_LOCK => self.run_nv(code, index, rest)?,
             CC_PCR_RESET => {
                 self.pcrs.reset(handle, rest)?;
                 Output::default()
@@ -450,6 +452,28 @@ impl Device {
             // A row of the table with no arm here.
             _ => return Err(RC_COMMAND_CODE),
         })
+    }
+
+    /// The commands on the data and locks of NV indexes; `TPM2_NV_GlobalWriteLock` names none.
+    fn run_nv(&mut self, code: u32, index: u32, rest: &[u8]) -> Result<Output, u32> {
+        match code {
+            CC_NV_WRITE => self.nv.write(index, rest)?,
+            CC_NV_INCREMENT => self.nv.increment(index, rest)?,
+            CC_NV_SET_BITS => self.nv.set_bits(index, rest)?,
+            CC_NV_EXTEND => self.nv.extend(index, rest)?,
+            CC_NV_WRITE_LOCK => self.nv.write_lock(index, rest)?,
+            CC_NV_READ_LOCK => self.nv.read_lock(index, rest)?,
+            CC_NV_GLOBAL_WRITE_LOCK => self.nv.global_write_lock(rest)?,
+            CC_NV_READ => {
+                return Ok(Output {
+                    handle: None,
+                    parameters: self.nv.read(index, rest)?,
+                });
+            }
+            // A command that `run_authorized` does not send here.
+            _ => return Err(RC_COMMAND_CODE),
+        }
+        Ok(Output::default())
     }
 
     /// `TPM2_Clear` (Part 3 24.6). Sessions stay; the update counter advances, which voids a policy that read it and,
@@ -496,6 +520,9 @@ impl Device {
             _ => return Err(in_parameter(RC_VALUE, 1)),
         };
         // TPM Reset with nothing saved, else Restart or Resume (Part 3 9.3). The saved state is used up.
+        if !resume {
+            self.nv.start_up(self.saved.is_none());
+        }
         self.pcrs = self
             .saved
             .take()

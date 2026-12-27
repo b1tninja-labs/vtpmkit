@@ -1,17 +1,24 @@
 //! NV indexes, held in memory: `TPM2_NV_DefineSpace`, `UndefineSpace`, `ReadPublic`, `Write`, `Increment`, `SetBits`,
-//! `Extend` and `Read`.
+//! `Extend`, `Read`, `ReadLock`, `WriteLock` and `GlobalWriteLock`.
 //!
 //! Basis: Library Rev 01.59 Part 1 37.2, Part 3 31.1 to 31.4, 31.6 to 31.10 and 31.13; Part 2 `TPM_NT`,
-//! `TPMS_NV_PUBLIC` and `TPMA_NV`.
+//! `TPMS_NV_PUBLIC` and `TPMA_NV`. The locks: Part 3 31.11, 31.12 and 31.14 with their detailed actions, and Part 4 code
+//! `NvSetStartupAttributes`, `NvSetGlobalLock`, `NvWriteAccessChecks` and `NvReadAccessChecks`.
 //!
 //! Nothing is written anywhere: what an index holds is lost with the device (decision D5). Only ordinary, counter, bit
-//! field and extend indexes, none of them orderly or cleared at startup, under
+//! field and extend indexes, under
 //! owner authorization or the index's own `authValue`, which dictionary attack protection covers unless the index is
 //! `noDA` (`da.rs`). Octets never written read as zero, which is this device's choice.
+//!
+//! A lock is a bit of the public area, so it changes the Name. It is looked at after the authorization, as the reference
+//! actions do (Part 3 5.4 lists it with the handle checks). `TPMA_NV_ORDERLY` is taken for every type but a counter:
+//! the data is forgotten by a TPM Reset and an update voids what `TPM2_Shutdown` saved. An orderly counter is refused,
+//! as nothing here can be lost with the power. There is no `TPM2_NV_ChangeAuth`: it needs the ADMIN role, which for an
+//! index is a policy, and indexes take none.
 
 use crate::codes::{
     ALG_SHA256, HT_NV_INDEX, RC_ATTRIBUTES, RC_AUTH_UNAVAILABLE, RC_HANDLE, RC_HASH,
-    RC_INSUFFICIENT, RC_NV_AUTHORIZATION, RC_NV_DEFINED, RC_NV_RANGE, RC_NV_SPACE,
+    RC_INSUFFICIENT, RC_NV_AUTHORIZATION, RC_NV_DEFINED, RC_NV_LOCKED, RC_NV_RANGE, RC_NV_SPACE,
     RC_NV_UNINITIALIZED, RC_SIZE, RC_VALUE, RH_OWNER, RH_PLATFORM, in_handle, in_parameter,
 };
 use crate::crypto::{DIGEST, hash};
@@ -35,16 +42,41 @@ const ORDINARY: u32 = 0x0 << 4;
 const COUNTER: u32 = 0x1 << 4;
 const BITS: u32 = 0x2 << 4;
 const EXTEND: u32 = 0x4 << 4;
+const WRITELOCKED: u32 = 1 << 11;
 const WRITEALL: u32 = 1 << 12;
+/// `TPM2_NV_WriteLock` locks the index for good once it has been written.
+const WRITEDEFINE: u32 = 1 << 13;
+/// `TPM2_NV_WriteLock` locks the index until the next TPM Reset or Restart.
+const WRITE_STCLEAR: u32 = 1 << 14;
+/// `TPM2_NV_GlobalWriteLock` locks the index.
+const GLOBALLOCK: u32 = 1 << 15;
 const OWNERREAD: u32 = 1 << 17;
 const AUTHREAD: u32 = 1 << 18;
 const NO_DA: u32 = 1 << 25;
+/// The data need only be kept through an orderly shutdown.
+const ORDERLY: u32 = 1 << 26;
+/// The index is unwritten again after a TPM Reset or Restart.
+const CLEAR_STCLEAR: u32 = 1 << 27;
+const READLOCKED: u32 = 1 << 28;
 const WRITTEN: u32 = 1 << 29;
 /// The platform defined the index, so `TPM2_Clear` keeps it.
 const PLATFORMCREATE: u32 = 1 << 30;
+/// `TPM2_NV_ReadLock` locks the index until the next TPM Reset or Restart.
+const READ_STCLEAR: u32 = 1 << 31;
 /// What a definition may set besides the type. Everything else is refused.
-const DEFINABLE: u32 =
-    OWNERWRITE | AUTHWRITE | WRITEALL | OWNERREAD | AUTHREAD | NO_DA | PLATFORMCREATE;
+const DEFINABLE: u32 = OWNERWRITE
+    | AUTHWRITE
+    | WRITEALL
+    | WRITEDEFINE
+    | WRITE_STCLEAR
+    | GLOBALLOCK
+    | OWNERREAD
+    | AUTHREAD
+    | NO_DA
+    | ORDERLY
+    | CLEAR_STCLEAR
+    | PLATFORMCREATE
+    | READ_STCLEAR;
 
 #[derive(Default)]
 pub(crate) struct Nv {
@@ -84,6 +116,15 @@ impl Index {
         out
     }
 
+    /// Refuses a write-locked index.
+    fn writable(&self) -> Result<(), u32> {
+        if self.attributes & WRITELOCKED == 0 {
+            Ok(())
+        } else {
+            Err(RC_NV_LOCKED)
+        }
+    }
+
     /// The value of a counter or bit field, which is 8 octets.
     fn number(&self) -> u64 {
         self.data
@@ -97,7 +138,7 @@ impl Index {
         self.attributes |= WRITTEN;
     }
 
-    /// Changes when `WRITTEN` is first set.
+    /// Changes with `WRITTEN` and the two locks.
     fn name(&self) -> Vec<u8> {
         [&ALG_SHA256.to_be_bytes()[..], &hash(&[&self.public()])].concat()
     }
@@ -153,7 +194,7 @@ impl Nv {
                 index.attributes & OWNERWRITE != 0,
                 index.attributes & AUTHWRITE != 0,
             ),
-            Access::Read => (
+            Access::Read | Access::ReadLock => (
                 index.attributes & OWNERREAD != 0,
                 index.attributes & AUTHREAD != 0,
             ),
@@ -217,7 +258,11 @@ impl Nv {
         let unusable = attributes & !(DEFINABLE | TYPE) != 0
             || !matches!(kind, ORDINARY | COUNTER | BITS | EXTEND)
             || attributes & (OWNERWRITE | AUTHWRITE) == 0
-            || attributes & (OWNERREAD | AUTHREAD) == 0;
+            || attributes & (OWNERREAD | AUTHREAD) == 0
+            // A counter is never unwritten again (Part 3 31.1); an orderly one is this device's refusal.
+            || kind == COUNTER && attributes & (ORDERLY | CLEAR_STCLEAR) != 0
+            // A lock for good on what the next startup unwrites (Part 3 31.3 actions).
+            || attributes & CLEAR_STCLEAR != 0 && attributes & WRITEDEFINE != 0;
         if unusable {
             return Err(in_parameter(RC_ATTRIBUTES, 2));
         }
@@ -276,6 +321,7 @@ impl Nv {
         }
         let index = self.indexes.iter_mut().find(|i| i.handle == handle);
         let index = index.ok_or(in_handle(RC_HANDLE, 2))?;
+        index.writable()?;
         // The other types each have their own command.
         if index.attributes & TYPE != ORDINARY {
             return Err(RC_ATTRIBUTES);
@@ -336,10 +382,72 @@ impl Nv {
         Ok(())
     }
 
+    /// `TPM2_NV_WriteLock`. Locking a locked index is no error, whatever it was that locked it.
+    pub(crate) fn write_lock(&mut self, handle: u32, parameters: &[u8]) -> Result<(), u32> {
+        end(parameters)?;
+        self.lock(handle, WRITELOCKED, WRITEDEFINE | WRITE_STCLEAR)
+    }
+
+    /// `TPM2_NV_ReadLock`, which an unwritten index takes too.
+    pub(crate) fn read_lock(&mut self, handle: u32, parameters: &[u8]) -> Result<(), u32> {
+        end(parameters)?;
+        self.lock(handle, READLOCKED, READ_STCLEAR)
+    }
+
+    /// Sets `lock` on an index that has one of the attributes in `allowed`, or has the lock already.
+    fn lock(&mut self, handle: u32, lock: u32, allowed: u32) -> Result<(), u32> {
+        let index = self.indexes.iter_mut().find(|i| i.handle == handle);
+        let index = index.ok_or(in_handle(RC_HANDLE, 2))?;
+        if index.attributes & lock == 0 {
+            if index.attributes & allowed == 0 {
+                return Err(in_handle(RC_ATTRIBUTES, 2));
+            }
+            index.attributes |= lock;
+        }
+        Ok(())
+    }
+
+    /// `TPM2_NV_GlobalWriteLock`: every index with `GLOBALLOCK`, the platform's too, whoever asks.
+    pub(crate) fn global_write_lock(&mut self, parameters: &[u8]) -> Result<(), u32> {
+        end(parameters)?;
+        for index in &mut self.indexes {
+            if index.attributes & GLOBALLOCK != 0 {
+                index.attributes |= WRITELOCKED;
+            }
+        }
+        Ok(())
+    }
+
+    /// What a TPM Reset (`reset`) or Restart does to the indexes; a Resume does nothing (Part 4 `NvEntityStartup`).
+    pub(crate) fn start_up(&mut self, reset: bool) {
+        for index in &mut self.indexes {
+            index.attributes &= !READLOCKED;
+            // No counter has either attribute.
+            let forgotten =
+                index.attributes & CLEAR_STCLEAR != 0 || reset && index.attributes & ORDERLY != 0;
+            if forgotten {
+                index.attributes &= !WRITTEN;
+                // An unwritten index is taken to hold zeros.
+                index.data.fill(0);
+            }
+            // Only a written index with WRITEDEFINE stays locked.
+            if index.attributes & WRITTEN == 0 || index.attributes & WRITEDEFINE == 0 {
+                index.attributes &= !WRITELOCKED;
+            }
+        }
+    }
+
+    /// Whether an update of this index changes what `TPM2_Shutdown` saved.
+    pub(crate) fn is_orderly(&self, handle: u32) -> bool {
+        self.index(handle)
+            .is_some_and(|i| i.attributes & ORDERLY != 0)
+    }
+
     /// The index at `handle`, which has to be of this type.
     fn of_type(&mut self, handle: u32, kind: u32) -> Result<&mut Index, u32> {
         let index = self.indexes.iter_mut().find(|i| i.handle == handle);
         let index = index.ok_or(in_handle(RC_HANDLE, 2))?;
+        index.writable()?;
         if index.attributes & TYPE != kind {
             return Err(in_handle(RC_ATTRIBUTES, 2));
         }
@@ -357,6 +465,10 @@ impl Nv {
             return Err(in_parameter(RC_VALUE, 1));
         }
         let index = self.index(handle).ok_or(in_handle(RC_HANDLE, 2))?;
+        // The lock before what has been written (Part 4 `NvReadAccessChecks`).
+        if index.attributes & READLOCKED != 0 {
+            return Err(RC_NV_LOCKED);
+        }
         if index.attributes & WRITTEN == 0 {
             return Err(RC_NV_UNINITIALIZED);
         }
@@ -390,6 +502,9 @@ impl Nv {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Access {
     Undefine,
+    /// The data or the write lock, both under the write attributes.
     Write,
     Read,
+    /// Under the read attributes; unlike a read, it takes an index that has not been written.
+    ReadLock,
 }

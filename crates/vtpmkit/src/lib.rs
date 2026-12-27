@@ -17,7 +17,8 @@
 //! `CreatePrimary`, `Create`, `Load`, `ReadPublic`, `Sign` (ECC P-256, owner hierarchy), `LoadExternal` (a public key only)
 //! and `VerifySignature`, `GetRandom`, `Hash` (SHA-256 and
 //! SHA-384, with the hash-check ticket that `Sign` verifies) and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`,
-//! `Write`, `Increment`, `SetBits`, `Extend`, `Read` (ordinary, counter, bit field and extend indexes),
+//! `Write`, `Increment`, `SetBits`, `Extend`, `Read`, `ReadLock`, `WriteLock`, `GlobalWriteLock` (ordinary, counter, bit
+//! field and extend indexes; no `NV_ChangeAuth`),
 //! `HierarchyChangeAuth` (owner, platform and lockout), `Clear`, `ClearControl`, `EvictControl`,
 //! `DictionaryAttackLockReset`, `DictionaryAttackParameters` (with dictionary attack protection; no clock, so
 //! [`Device::time_passed`] says how much powered time has gone by), and hash and event sequences
