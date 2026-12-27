@@ -211,8 +211,9 @@ impl Nv {
             if !by_index {
                 return Err(RC_AUTH_UNAVAILABLE);
             }
-            // Said before the authValue is looked at (Part 3 31.1).
-            if matches!(access, Access::Read) && index.attributes & WRITTEN == 0 {
+            // Said before the authValue is looked at (Part 3 31.1), but a read lock is said first (Part 4
+            // `NvReadAccessChecks`), and `read` says it.
+            if matches!(access, Access::Read) && index.attributes & (WRITTEN | READLOCKED) == 0 {
                 return Err(RC_NV_UNINITIALIZED);
             }
             if index.attributes & NO_DA == 0 {

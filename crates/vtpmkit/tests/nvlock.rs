@@ -520,3 +520,22 @@ fn an_orderly_update_after_a_shutdown_makes_it_disorderly() {
         assert_eq!(failed_tries(&mut device), tries);
     }
 }
+
+#[test]
+fn a_read_lock_is_said_before_the_index_is_unwritten() {
+    let mut device = started();
+    let allowed = OWNERREAD | AUTHREAD | OWNERWRITE | READ_STCLEAR | NO_DA;
+    define(&mut device, INDEX, allowed, 4).unwrap();
+    read_lock(&mut device, INDEX).unwrap();
+    assert_eq!(read(&mut device, INDEX, 4), Err(LOCKED));
+    let parameters = [0, 4, 0, 0];
+    let code = CommandCode::NV_READ;
+    let by_index = send(
+        &mut device,
+        code,
+        &[INDEX, INDEX],
+        Some(b"pin"),
+        &parameters,
+    );
+    assert_eq!(by_index, Err(LOCKED));
+}
