@@ -10,9 +10,9 @@
 
 use crate::codes::{
     ALG_AES, ALG_CFB, ALG_NULL, ALG_SHA256, ALG_SHA384, ALG_XOR, CC_CREATE, CC_CREATE_PRIMARY,
-    CC_EVENT_SEQUENCE_COMPLETE, CC_GET_RANDOM, CC_GET_TEST_RESULT, CC_HASH, CC_HASH_SEQUENCE_START,
-    CC_HIERARCHY_CHANGE_AUTH, CC_HMAC, CC_HMAC_START, CC_LOAD, CC_LOAD_EXTERNAL,
-    CC_NV_DEFINE_SPACE, CC_NV_EXTEND, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_WRITE,
+    CC_ECDH_KEY_GEN, CC_ECDH_Z_GEN, CC_EVENT_SEQUENCE_COMPLETE, CC_GET_RANDOM, CC_GET_TEST_RESULT,
+    CC_HASH, CC_HASH_SEQUENCE_START, CC_HIERARCHY_CHANGE_AUTH, CC_HMAC, CC_HMAC_START, CC_LOAD,
+    CC_LOAD_EXTERNAL, CC_NV_DEFINE_SPACE, CC_NV_EXTEND, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_WRITE,
     CC_OBJECT_CHANGE_AUTH, CC_PCR_EVENT, CC_POLICY_AUTHORIZE, CC_POLICY_GET_DIGEST, CC_POLICY_PCR,
     CC_POLICY_SECRET, CC_READ_PUBLIC, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SIGN,
     CC_START_AUTH_SESSION, CC_STIR_RANDOM, CC_UNSEAL, CC_VERIFY_SIGNATURE, RC_HASH,
@@ -93,6 +93,7 @@ pub(crate) const fn sized(code: u32) -> (bool, bool) {
         | CC_CREATE
         | CC_LOAD
         | CC_LOAD_EXTERNAL
+        | CC_ECDH_Z_GEN
         | CC_HMAC
         | CC_HASH
         | CC_SEQUENCE_COMPLETE
@@ -114,7 +115,7 @@ pub(crate) const fn sized(code: u32) -> (bool, bool) {
         | CC_POLICY_AUTHORIZE
         | CC_POLICY_PCR => (true, false),
         CC_NV_READ | CC_NV_READ_PUBLIC | CC_READ_PUBLIC | CC_GET_RANDOM | CC_POLICY_GET_DIGEST
-        | CC_UNSEAL | CC_GET_TEST_RESULT => (false, true),
+        | CC_UNSEAL | CC_GET_TEST_RESULT | CC_ECDH_KEY_GEN => (false, true),
         _ => (false, false),
     }
 }
@@ -134,12 +135,13 @@ mod tests {
     #[test]
     fn the_sized_parameters_are_those_of_the_part_4_table() {
         const DECRYPT: &[u32] = &[
-            0x129, 0x12A, 0x131, 0x136, 0x137, 0x13C, 0x13E, 0x146, 0x150, 0x151, 0x153, 0x155,
-            0x157, 0x15B, 0x15C, 0x15D, 0x167, 0x16A, 0x176, 0x177, 0x17D, 0x17F, 0x185, 0x186,
+            0x129, 0x12A, 0x131, 0x136, 0x137, 0x13C, 0x13E, 0x146, 0x150, 0x151, 0x153, 0x154,
+            0x155, 0x157, 0x15B, 0x15C, 0x15D, 0x167, 0x16A, 0x176, 0x177, 0x17D, 0x17F, 0x185,
+            0x186,
         ];
         const ENCRYPT: &[u32] = &[
-            0x131, 0x13E, 0x14E, 0x150, 0x151, 0x153, 0x155, 0x157, 0x15E, 0x167, 0x169, 0x173,
-            0x176, 0x17B, 0x17C, 0x17D, 0x189,
+            0x131, 0x13E, 0x14E, 0x150, 0x151, 0x153, 0x154, 0x155, 0x157, 0x15E, 0x163, 0x167,
+            0x169, 0x173, 0x176, 0x17B, 0x17C, 0x17D, 0x189,
         ];
         for command in COMMANDS {
             let code = command.code;

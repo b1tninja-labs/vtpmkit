@@ -5,7 +5,7 @@
 //!
 //! `TestParms` takes what `keys.rs` takes in a template and nothing else: HMAC with SHA-256 for a keyedHash key, and
 //! for ECC the curve P-256 with no KDF, either with AES-128-CFB and no scheme (a storage key) or with no symmetric
-//! algorithm and ECDSA with SHA-256 or no scheme.
+//! algorithm and ECDSA or ECDH with SHA-256 or no scheme.
 //!
 //! The device draws its random octets from the operating system, which takes nothing from here. What `StirRandom` is
 //! given is hashed into a pool that `GetRandom` mixes into its answer; nonces and keys do not pass through it.
@@ -13,9 +13,9 @@
 use sha2::{Digest, Sha384};
 
 use crate::codes::{
-    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_KEYEDHASH, ALG_NULL, ALG_SHA256, ECC_NIST_P256,
-    RC_CURVE, RC_HASH, RC_INSUFFICIENT, RC_KDF, RC_MODE, RC_SCHEME, RC_SIZE, RC_SYMMETRIC, RC_TYPE,
-    RC_VALUE, in_parameter,
+    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDH, ALG_ECDSA, ALG_KEYEDHASH, ALG_NULL, ALG_SHA256,
+    ECC_NIST_P256, RC_CURVE, RC_HASH, RC_INSUFFICIENT, RC_KDF, RC_MODE, RC_SCHEME, RC_SIZE,
+    RC_SYMMETRIC, RC_TYPE, RC_VALUE, in_parameter,
 };
 use crate::keys::{Shape, keyed_hash_scheme};
 use crate::wire::{buffer, end, take};
@@ -53,7 +53,7 @@ pub(crate) fn test_parms(mut from: &[u8]) -> Result<Vec<u8>, u32> {
             };
             match word(&mut from)? {
                 ALG_NULL => {}
-                ALG_ECDSA if !storage => {
+                ALG_ECDSA | ALG_ECDH if !storage => {
                     if word(&mut from)? != ALG_SHA256 {
                         return Err(bad(RC_HASH));
                     }

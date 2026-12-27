@@ -15,7 +15,7 @@ use vtpmkit::Device;
 const OWNER: u32 = 0x4000_0001;
 
 /// Every command the device implements, as `TPM_CAP_COMMANDS` names it. A new command needs its `TPMA_CC` here.
-const COMMANDS: [u32; 57] = [
+const COMMANDS: [u32; 59] = [
     0x0440_0120, // EvictControl
     0x0440_0122, // NV_UndefineSpace
     0x02C0_0126, // Clear
@@ -44,12 +44,14 @@ const COMMANDS: [u32; 57] = [
     0x0400_0150, // ObjectChangeAuth
     0x0400_0151, // PolicySecret
     0x0200_0153, // Create
+    0x0200_0154, // ECDH_ZGen
     0x0200_0155, // HMAC
     0x1200_0157, // Load
     0x1200_015B, // HMAC_Start
     0x0200_015C, // SequenceUpdate
     0x0200_015D, // Sign
     0x0200_015E, // Unseal
+    0x0200_0163, // ECDH_KeyGen
     0x0000_0165, // FlushContext
     0x1000_0167, // LoadExternal
     0x0200_0169, // NV_ReadPublic
@@ -185,7 +187,7 @@ fn the_commands_are_listed_with_their_attributes() {
             "{first:#x}"
         );
     }
-    assert_eq!(commands(&mut device, 0x18C, 1), (false, vec![COMMANDS[56]]));
+    assert_eq!(commands(&mut device, 0x18C, 1), (false, vec![COMMANDS[58]]));
     assert_eq!(commands(&mut device, 0x18D, 9), (false, Vec::new()));
     assert_eq!(commands(&mut device, 0, 0), (true, Vec::new()));
 }
@@ -220,6 +222,7 @@ fn the_algorithms_are_those_a_command_takes() {
         (0x000B, 0x004), // SHA256
         (0x000C, 0x004), // SHA384
         (0x0018, 0x501), // ECDSA
+        (0x0019, 0x401), // ECDH
         (0x0023, 0x009), // ECC
         (0x0043, 0x202), // CFB
     ];

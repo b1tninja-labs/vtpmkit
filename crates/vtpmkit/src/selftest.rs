@@ -12,10 +12,12 @@ use p256::ecdsa::{Signature, SigningKey};
 use sha2::{Digest, Sha384};
 
 use crate::codes::{
-    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_HMAC, ALG_KEYEDHASH, ALG_SHA256, ALG_SHA384, ALG_XOR,
-    RC_FAILURE, RC_INSUFFICIENT, RC_NEEDS_TEST, RC_SIZE, RC_SUCCESS, RC_VALUE, in_parameter,
+    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDH, ALG_ECDSA, ALG_HMAC, ALG_KEYEDHASH, ALG_SHA256,
+    ALG_SHA384, ALG_XOR, RC_FAILURE, RC_INSUFFICIENT, RC_NEEDS_TEST, RC_SIZE, RC_SUCCESS, RC_VALUE,
+    in_parameter,
 };
 use crate::crypto::{cfb, hash, hmac};
+use crate::keys::ecdh_known_answer;
 use crate::wire::{end, length, take};
 
 /// `MAX_ALG_LIST_SIZE`: the most algorithms in the list of a command.
@@ -68,18 +70,20 @@ enum Test {
     Hmac,
     Cfb,
     Ecdsa,
+    Ecdh,
 }
 
-const TESTS: [Test; 5] = [
+const TESTS: [Test; 6] = [
     Test::Sha256,
     Test::Sha384,
     Test::Hmac,
     Test::Cfb,
     Test::Ecdsa,
+    Test::Ecdh,
 ];
 
 /// Which test covers each algorithm that the device reports, in identifier order.
-const COVERS: [(u16, Test); 9] = [
+const COVERS: [(u16, Test); 10] = [
     (ALG_HMAC, Test::Hmac),
     (ALG_AES, Test::Cfb),
     (ALG_KEYEDHASH, Test::Hmac),
@@ -88,6 +92,7 @@ const COVERS: [(u16, Test); 9] = [
     (ALG_SHA256, Test::Sha256),
     (ALG_SHA384, Test::Sha384),
     (ALG_ECDSA, Test::Ecdsa),
+    (ALG_ECDH, Test::Ecdh),
     (ALG_ECC, Test::Ecdsa),
     (ALG_CFB, Test::Cfb),
 ];
@@ -107,6 +112,7 @@ fn passes(test: Test) -> bool {
             encrypted && data == CFB_PLAIN
         }
         Test::Ecdsa => ecdsa(),
+        Test::Ecdh => ecdh_known_answer(),
     }
 }
 

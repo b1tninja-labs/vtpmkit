@@ -17,7 +17,7 @@
 //! `PolicyCommandCode`, `PolicyOR`, `PolicyRestart`,
 //! `PolicyGetDigest`, `PolicySecret` (no expiration, so no ticket), `PolicyAuthorize`, `FlushContext`,
 //! `CreatePrimary`, `Create`, `Load`, `ReadPublic`, `Sign` (ECC P-256, owner hierarchy), `LoadExternal` (a public key only)
-//! and `VerifySignature`, `GetRandom`, `Hash` (SHA-256 and
+//! and `VerifySignature`, `ECDH_ZGen` (ECC P-256 decryption keys) and `ECDH_KeyGen`, `GetRandom`, `Hash` (SHA-256 and
 //! SHA-384, with the hash-check ticket that `Sign` verifies) and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`,
 //! `Write`, `Increment`, `SetBits`, `Extend`, `Read`, `ReadLock`, `WriteLock`, `GlobalWriteLock` (ordinary, counter, bit
 //! field and extend indexes; no `NV_ChangeAuth`),
@@ -28,7 +28,7 @@
 //! `HMAC` with HMAC-SHA256 keys that `CreatePrimary` and `Create` make, and `Unseal` of the sealed data objects that they
 //! take, with `ObjectChangeAuth` for a child of a storage key.
 //! Nothing is written to disk: a "persistent" object survives a TPM Reset ([`Device::tpm_init`]) and is lost with the
-//! process. A policy session authorizes only `Sign`, `HMAC` and `HMAC_Start` with a key that has an `authPolicy`, `Unseal`
+//! process. A policy session authorizes only `Sign`, `HMAC`, `HMAC_Start` and `ECDH_ZGen` with a key that has an `authPolicy`, `Unseal`
 //! and `ObjectChangeAuth` (and `PolicySecret` for one), and the only assertions are `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`,
 //! `PolicyCommandCode`, `PolicyOR`, `PolicySecret` and `PolicyAuthorize`: there is no policy
 //! on storage keys, NV indexes, PCRs or the hierarchies. A session may encrypt the first

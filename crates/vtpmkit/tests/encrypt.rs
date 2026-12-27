@@ -2175,3 +2175,80 @@ fn every_truncation_and_octet_change_of_an_encrypted_change_of_auth_is_answered(
     let reply = device.execute(&good);
     assert_eq!(reply[6..10], [0; 4]);
 }
+
+// `TPM2_ECDH_ZGen` and `ECDH_KeyGen` with these sessions: `ring` is the other party.
+
+/// `ZGen` takes its point encrypted and gives the shared one encrypted; `KeyGen` gives `zPoint` encrypted and the
+/// ephemeral public point in the clear.
+#[test]
+fn a_shared_secret_crosses_only_encrypted() {
+    use ring::agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral};
+    use ring::rand::SystemRandom;
+
+    for kind in [CFB, XOR] {
+        let mut device = started();
+        let mut template = words(&[0x0023, 0x000B]);
+        template.extend_from_slice(&0x0002_0472_u32.to_be_bytes());
+        template.extend(words(&[0, 0x0010, 0x0019, 0x000B, 0x0003, 0x0010, 0, 0]));
+        let parameters = creation(b"pin", &[], &template);
+        let mut uses = [Use::Pw(&[])];
+        let made = run(
+            &mut device,
+            CREATE_PRIMARY,
+            &[OWNER],
+            &[],
+            &mut uses,
+            &parameters,
+        )
+        .unwrap();
+        let handle = made.handles[0];
+        let (_, public) = open(&mut device, READ_PUBLIC, &[handle], &[]).unwrap();
+        let name = split(split(&public).1).0.to_vec();
+        let area = split(&public).0;
+        let tail = &area[area.len() - 68..];
+        let ours = [&[4][..], &tail[2..34], &tail[36..]].concat();
+
+        let rng = SystemRandom::new();
+        let private = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
+        let theirs = private.compute_public_key().unwrap().as_ref().to_vec();
+        let point = sized(&[sized(&theirs[1..33]), sized(&theirs[33..])].concat());
+        let mut session = unbound(&mut device, kind);
+        let mut uses = [Use::Auth {
+            session: &mut session,
+            attributes: CONTINUE | DECRYPT | ENCRYPT,
+            key: b"pin",
+            value: b"pin",
+        }];
+        let names: [&[u8]; 1] = [&name];
+        let reply = run(&mut device, 0x154, &[handle], &names, &mut uses, &point).unwrap();
+        assert!(!reply.sent.windows(32).any(|w| w == &theirs[1..33]));
+        assert_ne!(reply.received, reply.parameters);
+        let peer = UnparsedPublicKey::new(&ECDH_P256, ours);
+        let secret = agree_ephemeral(private, &peer, <[u8]>::to_vec).unwrap();
+        assert_eq!(split(split(&reply.parameters).0).0, secret);
+        assert!(!reply.received.windows(32).any(|w| w == secret));
+
+        let mut session = unbound(&mut device, kind);
+        let mut uses = [extra(&mut session, CONTINUE | ENCRYPT)];
+        let reply = run(&mut device, 0x163, &[handle], &names, &mut uses, &[]).unwrap();
+        let (z, made) = split(&reply.parameters);
+        assert_ne!(split(&reply.received).0, z);
+        assert_eq!(split(&reply.received).1, made);
+        // What is in the clear is a point, and the one that was encrypted is what the key makes of it.
+        let mut uses = [Use::Pw(b"pin")];
+        let again = run(&mut device, 0x154, &[handle], &names, &mut uses, made).unwrap();
+        assert_eq!(split(&again.parameters).0, z);
+        // `KeyGen` has no first parameter to decrypt.
+        let mut session = unbound(&mut device, kind);
+        let mut uses = [extra(&mut session, CONTINUE | DECRYPT)];
+        let got = run(
+            &mut device,
+            0x163,
+            &[handle],
+            &names,
+            &mut uses,
+            &sized(&[]),
+        );
+        assert_eq!(got.map(|_| ()), Err(0x982));
+    }
+}

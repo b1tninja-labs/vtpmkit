@@ -23,10 +23,13 @@ const KEYEDHASH: u16 = 0x0008;
 const SHA256: u16 = 0x000B;
 const SHA384: u16 = 0x000C;
 const ECDSA: u16 = 0x0018;
+const ECDH: u16 = 0x0019;
 const ECC: u16 = 0x0023;
 const CFB: u16 = 0x0043;
 const XOR: u16 = 0x000A;
-const ALL: [u16; 9] = [HMAC, AES, KEYEDHASH, XOR, SHA256, SHA384, ECDSA, ECC, CFB];
+const ALL: [u16; 10] = [
+    HMAC, AES, KEYEDHASH, XOR, SHA256, SHA384, ECDSA, ECDH, ECC, CFB,
+];
 
 fn send(device: &mut Device, code: u32, parameters: &[u8]) -> Result<Vec<u8>, u32> {
     let size = u32::try_from(10 + parameters.len()).unwrap();
@@ -98,15 +101,15 @@ fn an_incremental_test_takes_what_it_is_asked_and_says_what_is_left() {
     // AES brings CFB, which is its test.
     assert_eq!(
         incremental(&mut device, &[AES]),
-        [HMAC, KEYEDHASH, XOR, SHA256, SHA384, ECDSA, ECC]
+        [HMAC, KEYEDHASH, XOR, SHA256, SHA384, ECDSA, ECDH, ECC]
     );
     assert_eq!(
         incremental(&mut device, &[KEYEDHASH, XOR, ECC]),
-        [SHA256, SHA384]
+        [SHA256, SHA384, ECDH]
     );
     assert_eq!(result(&mut device), NEEDS_TEST);
     assert_eq!(
-        incremental(&mut device, &[SHA384, SHA256]),
+        incremental(&mut device, &[SHA384, SHA256, ECDH]),
         Vec::<u16>::new()
     );
     assert_eq!(result(&mut device), 0);
@@ -138,7 +141,7 @@ fn a_bad_request_for_a_test_tests_nothing() {
     }
     assert_eq!(incremental(&mut device, &[]), ALL);
     // The longest list is taken.
-    assert_eq!(incremental(&mut device, &[SHA256; 64]).len(), 8);
+    assert_eq!(incremental(&mut device, &[SHA256; 64]).len(), 9);
 }
 
 #[test]
@@ -161,13 +164,14 @@ fn stirring_takes_up_to_128_octets() {
 fn the_parameters_of_the_keys_here_are_taken() {
     let mut device = started();
     let (null, p256) = (0x10, 3);
-    let taken: [&[u16]; 5] = [
+    let taken: [&[u16]; 6] = [
         &[KEYEDHASH, HMAC, SHA256],
         // A sealed data object.
         &[KEYEDHASH, null],
         &[ECC, AES, 128, CFB, null, p256, null],
         &[ECC, null, ECDSA, SHA256, p256, null],
         &[ECC, null, null, p256, null],
+        &[ECC, null, ECDH, SHA256, p256, null],
     ];
     for parameters in taken {
         let answer = send(&mut device, PARMS, &words(parameters));
@@ -180,7 +184,7 @@ fn parameters_that_no_key_here_has_are_refused_by_what_is_wrong() {
     let mut device = started();
     let (null, p256) = (0x10, 3);
     let (rsa, sha1, p384, xor) = (0x01, 0x04, 4, 0x0A);
-    let refused: [(&[u16], u32); 12] = [
+    let refused: [(&[u16], u32); 14] = [
         (&[rsa, null, null, 2048, 0, 0], 0x08A),
         (&[KEYEDHASH, xor], 0x092),
         (&[KEYEDHASH, HMAC, SHA384], 0x083),
@@ -194,6 +198,8 @@ fn parameters_that_no_key_here_has_are_refused_by_what_is_wrong() {
         (&[ECC, null, null, p384, null], 0x0A6),
         (&[ECC, null, null, p256, SHA256], 0x08C),
         (&[ECC, null, null, p256], 0x09A),
+        (&[ECC, AES, 128, CFB, ECDH, SHA256, p256, null], 0x092),
+        (&[ECC, null, ECDH, SHA384, p256, null], 0x083),
     ];
     for (parameters, code) in refused {
         let answer = send(&mut device, PARMS, &words(parameters));

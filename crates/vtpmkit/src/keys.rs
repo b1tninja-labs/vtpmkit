@@ -1,17 +1,19 @@
 //! ECC P-256 keys, HMAC keys and sealed data objects. The device's own are under the owner hierarchy:
 //! `TPM2_CreatePrimary`, `TPM2_Create`, `TPM2_Load`, `TPM2_ReadPublic`, `TPM2_Sign` (ECC), `TPM2_HMAC` and
 //! `TPM2_EvictControl`. A caller's public key, and verification, are in `external.rs`; `TPM2_Unseal` and
-//! `TPM2_ObjectChangeAuth` are in `sealed.rs`.
+//! `TPM2_ObjectChangeAuth` are in `sealed.rs`; `TPM2_ECDH_KeyGen` and `ECDH_ZGen` are in
+//! `ecdh.rs`.
 //!
 //! Basis: Library Rev 01.59 Part 3 12.1, 12.2, 20.2 and 24.1; Part 1 22.2 to 22.5 (the private area), 26.5 (Qualified
 //! Name), 27.8 (creation data); Part 2 `TPMT_PUBLIC`, `TPMA_OBJECT`, `TPMS_CREATION_DATA`, `TPMT_TK_CREATION`.
 //!
-//! Only four shapes of object are taken, the fourth being a sealed data object (`sealed.rs`): a storage parent (ECC, restricted, decrypt, AES-128-CFB), an unrestricted ECC
+//! Only five shapes of object are taken, the fourth being a sealed data object (`sealed.rs`): a storage parent (ECC, restricted, decrypt, AES-128-CFB), an unrestricted ECC
 //! signing key (ECDSA with SHA-256) and an unrestricted keyedHash signing key, which is an HMAC key with the scheme HMAC
-//! over SHA-256 (Part 4 `SchemeChecks` allows a key that only signs no other). All are `fixedTPM` and `fixedParent`, the
+//! over SHA-256 (Part 4 `SchemeChecks` allows a key that only signs no other). The fifth is an unrestricted ECC decryption
+//! key for key agreement (`decrypt` SET, `restricted` and `sign` CLEAR), with the scheme ECDH with SHA-256 or none. All are `fixedTPM` and `fixedParent`, the
 //! keys `sensitiveDataOrigin` too; with `noDA` clear, dictionary attack protection covers the key's `authValue` (`da.rs`). A
-//! storage parent has `userWithAuth` and no `authPolicy`; a signing key may clear the one and name the other (Part 1
-//! 19.7).
+//! storage parent has `userWithAuth` and no `authPolicy`; a signing or key-agreement key may clear the one and name the other
+//! (Part 1 19.7).
 //!
 //! An HMAC key is 32 octets that only the device has: random for a child, derived under a label of its own for a primary.
 //! A caller cannot supply one (`sensitiveDataOrigin`), so it is never a proof, a `seedValue` or a key that protects a
@@ -30,12 +32,13 @@
 use std::collections::BTreeMap;
 
 use hmac::{Hmac, Mac};
+use p256::SecretKey;
 use p256::ecdsa::signature::hazmat::PrehashSigner;
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use sha2::Sha256;
 
 use crate::codes::{
-    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_HMAC, ALG_KEYEDHASH, ALG_NULL, ALG_SHA256,
+    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDH, ALG_ECDSA, ALG_HMAC, ALG_KEYEDHASH, ALG_NULL, ALG_SHA256,
     ALG_SHA384, ALG_XOR, ECC_NIST_P256, HT_PERSISTENT, HT_TRANSIENT, PLATFORM_PERSISTENT,
     RC_ATTRIBUTES, RC_BINDING, RC_CURVE, RC_FAILURE, RC_HANDLE, RC_HASH, RC_HIERARCHY,
     RC_INSUFFICIENT, RC_INTEGRITY, RC_KDF, RC_KEY, RC_MODE, RC_NV_DEFINED, RC_NV_SPACE,
@@ -54,8 +57,11 @@ pub(crate) const SLOTS: usize = 3;
 /// Objects that can be persistent at once: the profile's minimum (PTP 1.05 4.1, `TPM_PT_HR_PERSISTENT_MIN`).
 pub(crate) const PERSISTENT: usize = 7;
 
+mod ecdh;
 mod external;
 mod sealed;
+
+pub(crate) use ecdh::known_answer as ecdh_known_answer;
 
 const FIXED_TPM: u32 = 1 << 1;
 const FIXED_PARENT: u32 = 1 << 4;
@@ -69,6 +75,7 @@ const SIGN: u32 = 1 << 18;
 const COMMON: u32 = FIXED_TPM | FIXED_PARENT | SENSITIVE_DATA_ORIGIN | USER_WITH_AUTH | NO_DA;
 const STORAGE: u32 = COMMON | RESTRICTED | DECRYPT;
 const SIGNING: u32 = COMMON | SIGN;
+const AGREEMENT: u32 = COMMON | DECRYPT;
 /// What a sealed data object has to have; `userWithAuth`, `adminWithPolicy` and `noDA` are the caller's choice.
 const SEALED: u32 = FIXED_TPM | FIXED_PARENT;
 /// The most data a sealed object holds: `MAX_SYM_DATA` (Part 2 `TPMU_SENSITIVE_CREATE`).
@@ -84,6 +91,26 @@ pub(crate) struct Keys {
     slots: [Option<Object>; SLOTS],
     /// By persistent handle; at most `PERSISTENT`.
     persistent: BTreeMap<u32, Object>,
+}
+
+#[cfg(test)]
+impl Keys {
+    /// Puts a key-agreement key with a private scalar of the test's into a slot.
+    fn agreement_key(&mut self, private: [u8; DIGEST], hierarchy: u32) -> u32 {
+        self.load_into_slot(Object {
+            public: Vec::new(),
+            name: Vec::new(),
+            qualified_name: Vec::new(),
+            auth: Vec::new(),
+            policy: Vec::new(),
+            secrets: Secrets::default(),
+            user_with_auth: true,
+            hierarchy,
+            guard: Guard::Exempt,
+            kind: agreement(&private).unwrap(),
+        })
+        .unwrap()
+    }
 }
 
 /// Says how many objects are loaded and nothing of what is in them: seeds, proofs, `authValue`s and private keys are not
@@ -138,6 +165,8 @@ enum Kind {
         /// The key's public area names a scheme, so `inScheme` need not.
         schemed: bool,
     },
+    /// A key-agreement key (`TPM2_ECDH_ZGen`).
+    Agreement(Box<SecretKey>),
     /// A keyedHash signing key: the HMAC key.
     Hmac([u8; DIGEST]),
     /// A sealed data object: the caller's data, its private part, is a key of nothing.
@@ -155,6 +184,8 @@ pub(crate) enum Shape {
     Storage,
     /// An ECC signing key.
     Signing,
+    /// An ECC key-agreement key.
+    Agreement,
     /// A keyedHash signing key.
     Hmac,
     /// A sealed data object: a keyedHash object that neither signs nor decrypts.
@@ -221,6 +252,7 @@ fn public(octets: &[u8], n: u32) -> Result<Public<'_>, u32> {
         _ if attributes & !chosen == SEALED && keyed => Shape::Sealed,
         _ if attributes | NO_DA | USER_WITH_AUTH == SIGNING && keyed => Shape::Hmac,
         _ if attributes | NO_DA | USER_WITH_AUTH == SIGNING => Shape::Signing,
+        _ if !keyed && attributes | NO_DA | USER_WITH_AUTH == AGREEMENT => Shape::Agreement,
         _ => return Err(bad(RC_ATTRIBUTES)),
     };
     let storage = shape == Shape::Storage;
@@ -261,7 +293,14 @@ fn public(octets: &[u8], n: u32) -> Result<Public<'_>, u32> {
     }
     let schemed = match word(&mut from)? {
         ALG_NULL => false,
-        ALG_ECDSA if !storage => {
+        ALG_ECDSA if shape == Shape::Signing => {
+            if word(&mut from)? != ALG_SHA256 {
+                return Err(bad(RC_HASH));
+            }
+            true
+        }
+        // The hash is named for a KDF that `TPM2_ECDH_ZGen` does not run.
+        ALG_ECDH if shape == Shape::Agreement => {
             if word(&mut from)? != ALG_SHA256 {
                 return Err(bad(RC_HASH));
             }
@@ -343,6 +382,12 @@ fn key_pair(private: &[u8]) -> Option<(SigningKey, [u8; DIGEST], [u8; DIGEST])> 
     let x = (*point.x()?).into();
     let y = (*point.y()?).into();
     Some((key, x, y))
+}
+
+/// The key-agreement key of a private scalar that `key_pair` has taken.
+fn agreement(private: &[u8]) -> Result<Kind, u32> {
+    let key = SecretKey::from_slice(private).map_err(|_| RC_FAILURE)?;
+    Ok(Kind::Agreement(Box::new(key)))
 }
 
 /// The parameters that `TPM2_Create` and `TPM2_CreatePrimary` share.
@@ -543,6 +588,7 @@ impl Object {
             Kind::Storage(seed) => Kind::Storage(*seed),
             Kind::Hmac(key) => Kind::Hmac(*key),
             Kind::Sealed => Kind::Sealed,
+            Kind::Agreement(key) => Kind::Agreement(key.clone()),
             Kind::Signing { key, schemed } => Kind::Signing {
                 key: key.clone(),
                 schemed: *schemed,
@@ -778,7 +824,7 @@ impl Keys {
             let public = keyed_octets(wanted.public.head, &unique);
             (Kind::Hmac(key), secrets, public)
         } else {
-            let (key, x, y) = (0u32..16)
+            let (private, key, x, y) = (0u32..16)
                 .find_map(|counter| {
                     let private: [u8; DIGEST] = kdfa(
                         &owner.seed,
@@ -787,11 +833,13 @@ impl Keys {
                         &counter.to_be_bytes(),
                     )
                     .ok()?;
-                    key_pair(&private)
+                    key_pair(&private).map(|(key, x, y)| (private, key, x, y))
                 })
                 .ok_or(RC_FAILURE)?;
             let kind = if wanted.public.shape == Shape::Storage {
                 Kind::Storage(kdfa(&owner.seed, "vtpm seedValue", &template, &[])?)
+            } else if wanted.public.shape == Shape::Agreement {
+                agreement(&private)?
             } else {
                 Kind::Signing {
                     key: Box::new(key),
@@ -929,6 +977,8 @@ impl Keys {
             }
             if area.shape == Shape::Storage {
                 Kind::Storage(seed_value.try_into().map_err(|_| binding)?)
+            } else if area.shape == Shape::Agreement {
+                agreement(&private)?
             } else {
                 Kind::Signing {
                     key: Box::new(key),

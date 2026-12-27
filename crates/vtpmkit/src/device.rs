@@ -18,6 +18,7 @@
 //! - Part 3 28.5 (`TPM2_EvictControl`, in `keys.rs`): "persistent" is for the life of the process; nothing is written to
 //!   disk. The platform's physical presence is not asked.
 //! - Part 3 12.3 and 20.1 (`TPM2_LoadExternal` of a public key, `TPM2_VerifySignature`, in `keys/external.rs`).
+//! - Part 3 14.4 and 14.5 (`TPM2_ECDH_KeyGen`, `TPM2_ECDH_ZGen`, in `keys/ecdh.rs`).
 //! - Part 3 31.11, 31.12 and 31.14 (the NV locks, in `nv.rs`).
 //! - Part 3 23.2, 23.4 and 23.16 (`TPM2_PolicySecret`, `TPM2_PolicyAuthorize`, in `session.rs`).
 //! - Part 3 10.2 to 10.4 (self tests, in `selftest.rs`), 16.2 and 30.3 (`TPM2_StirRandom`, `TestParms`, in
@@ -34,8 +35,8 @@
 //!   `session.rs` and `param.rs`). There is no audit session, so a command with no handle to authorize and no parameter
 //!   to encrypt refuses a sessions tag with `TPM_RC_AUTH_CONTEXT`.
 //! - The only policy assertions are `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`,
-//!   `PolicyOR`, `PolicySecret` and `PolicyAuthorize`, and only a signing key or a sealed data object can have an
-//!   `authPolicy`: storage parents, NV indexes, PCRs and the hierarchies take no policy.
+//!   `PolicyOR`, `PolicySecret` and `PolicyAuthorize`, and only a signing key, a key-agreement key or a sealed data
+//!   object can have an `authPolicy`: storage parents, NV indexes, PCRs and the hierarchies take no policy.
 //! - No endorsementAuth, hierarchy policy (so no lockoutPolicy) or `TPM2_HierarchyControl`.
 //! - No clock: dictionary attack recovery happens only as [`Device::time_passed`] says that time has.
 //! - PCR banks cannot be reallocated.
@@ -50,9 +51,9 @@ use core::time::Duration;
 use crate::capability::{self, Loaded};
 use crate::codes::{
     CC_CLEAR, CC_CLEAR_CONTROL, CC_CREATE, CC_CREATE_PRIMARY, CC_DICTIONARY_ATTACK_LOCK_RESET,
-    CC_DICTIONARY_ATTACK_PARAMETERS, CC_EVENT_SEQUENCE_COMPLETE, CC_EVICT_CONTROL,
-    CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_GET_TEST_RESULT, CC_HASH,
-    CC_HASH_SEQUENCE_START, CC_HIERARCHY_CHANGE_AUTH, CC_HMAC, CC_HMAC_START,
+    CC_DICTIONARY_ATTACK_PARAMETERS, CC_ECDH_KEY_GEN, CC_ECDH_Z_GEN, CC_EVENT_SEQUENCE_COMPLETE,
+    CC_EVICT_CONTROL, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_GET_TEST_RESULT,
+    CC_HASH, CC_HASH_SEQUENCE_START, CC_HIERARCHY_CHANGE_AUTH, CC_HMAC, CC_HMAC_START,
     CC_INCREMENTAL_SELF_TEST, CC_LOAD, CC_LOAD_EXTERNAL, CC_NV_DEFINE_SPACE, CC_NV_EXTEND,
     CC_NV_GLOBAL_WRITE_LOCK, CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_LOCK, CC_NV_READ_PUBLIC,
     CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE, CC_NV_WRITE_LOCK, CC_OBJECT_CHANGE_AUTH,
@@ -220,6 +221,7 @@ impl Device {
             CC_NV_READ_PUBLIC => self.nv.read_public(rest),
             CC_READ_PUBLIC => self.keys.read_public(rest),
             CC_LOAD_EXTERNAL => self.keys.load_external(rest),
+            CC_ECDH_KEY_GEN => self.keys.ecdh_key_gen(rest),
             CC_VERIFY_SIGNATURE => self.keys.verify_signature(rest),
             CC_GET_RANDOM => get_random(rest, &self.stirred),
             CC_STIR_RANDOM => self.stirred.stir(rest),
@@ -516,6 +518,7 @@ impl Device {
             CC_CREATE => self.keys.create(handle, rest)?,
             CC_LOAD => self.keys.load(handle, rest)?,
             CC_SIGN => self.keys.sign(handle, rest)?,
+            CC_ECDH_Z_GEN => self.keys.ecdh_z_gen(handle, rest)?,
             CC_UNSEAL => self.keys.unseal(handle, rest)?,
             CC_OBJECT_CHANGE_AUTH => self.keys.change_auth(handle, index, rest)?,
             CC_HMAC | CC_HMAC_START => self.hmac(code, handle, rest)?,
