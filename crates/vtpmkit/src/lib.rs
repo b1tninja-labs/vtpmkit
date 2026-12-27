@@ -13,7 +13,7 @@
 //! Implemented: `TPM2_Startup`, `Shutdown`, `GetCapability` (algorithms, handles, commands, PCRs and TPM properties),
 //! `PCR_Read`, `PCR_Extend`, `PCR_Event`, `PCR_Reset`, `StartAuthSession` (unbound, unsalted, SHA-256; HMAC, policy and
 //! trial), `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR`, `PolicyRestart`,
-//! `PolicyGetDigest`, `FlushContext`,
+//! `PolicyGetDigest`, `PolicySecret` (no expiration, so no ticket), `PolicyAuthorize`, `FlushContext`,
 //! `CreatePrimary`, `Create`, `Load`, `ReadPublic`, `Sign` (ECC P-256, owner hierarchy), `LoadExternal` (a public key only)
 //! and `VerifySignature`, `GetRandom`, `Hash` (SHA-256 and
 //! SHA-384, with the hash-check ticket that `Sign` verifies) and `NV_DefineSpace`, `UndefineSpace`, `ReadPublic`,
@@ -24,8 +24,9 @@
 //! [`Device::time_passed`] says how much powered time has gone by), and hash and event sequences
 //! (`HashSequenceStart`, `SequenceUpdate`, `SequenceComplete`, `EventSequenceComplete`; no HMAC).
 //! Nothing is written to disk: a "persistent" object survives a TPM Reset ([`Device::tpm_init`]) and is lost with the
-//! process. A policy session authorizes only `Sign` with a signing key that has an `authPolicy`, and the only
-//! assertions are `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode` and `PolicyOR`: there is no policy
+//! process. A policy session authorizes only `Sign` with a signing key that has an `authPolicy` (and `PolicySecret` for
+//! one), and the only assertions are `PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR`,
+//! `PolicySecret` and `PolicyAuthorize`: there is no policy
 //! on storage keys, NV indexes, PCRs or the hierarchies. There is no parameter encryption,
 //! attestation command or endorsement key; the endorsement hierarchy has only a proof for hash-check tickets.
 

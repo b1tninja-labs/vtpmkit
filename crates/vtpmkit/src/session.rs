@@ -14,7 +14,15 @@
 //! the session's digest and, after `TPM2_PolicyPCR`, only while the PCR update counter is what it was then. After a use
 //! that keeps it loaded, or `TPM2_PolicyRestart`, it is as new. After `TPM2_PolicyCommandCode` it authorizes only that
 //! command. `TPM2_PolicyOR` replaces the digest alone, if the digest is on its list; a trial session is not asked.
-//! A trial session authorizes nothing. No assertion sets a time, `cpHash` or locality, so none of them is checked.
+//! A trial session authorizes nothing. No assertion sets a time or locality, so neither is checked.
+//!
+//! `TPM2_PolicySecret` (23.4) takes the authorization of any entity here and extends the digest with its Name and
+//! `policyRef`. A policy session serves as that authorization only if it asks for the `authValue` (`TPM_RC_MODE`). Its
+//! `cpHashA` binds the session to one command. The device has no clock, so any `expiration` but zero is
+//! `TPM_RC_NV_UNAVAILABLE`, what the Part 4 code answers where times cannot be compared, and no `TPMT_TK_AUTH` is ever
+//! made. `TPM2_PolicyAuthorize` (23.16) replaces the digest, if a `TPMT_TK_VERIFIED` of this device shows that the key
+//! named signed it with `policyRef`; what earlier assertions require of the authorization stays required. A trial
+//! session is asked for neither the ticket nor the parameter checks, only for the authorization itself.
 //!
 //! A wrong `authValue`, as a password or in an HMAC, is counted by `da.rs` for what it protects.
 //!
@@ -22,19 +30,23 @@
 //! when its policy covers that PCR (Part 1 17.9, PTP 1.05 Table 6).
 
 use hmac::Mac;
+use sha2::{Digest, Sha384};
 
 use crate::codes::{
-    ALG_NULL, ALG_SHA256, CC_POLICY_AUTH_VALUE, CC_POLICY_COMMAND_CODE, CC_POLICY_OR,
-    CC_POLICY_PCR, HMAC_SESSION_FIRST, HT_POLICY_SESSION, HT_SESSIONS, POLICY_SESSION_FIRST,
-    RC_ATTRIBUTES, RC_AUTH_MISSING, RC_AUTH_UNAVAILABLE, RC_AUTHSIZE, RC_FAILURE, RC_HANDLE,
-    RC_HASH, RC_INSUFFICIENT, RC_NONCE, RC_PCR_CHANGED, RC_POLICY_CC, RC_POLICY_FAIL,
+    ALG_NULL, ALG_SHA256, ALG_SHA384, CC_POLICY_AUTH_VALUE, CC_POLICY_AUTHORIZE,
+    CC_POLICY_COMMAND_CODE, CC_POLICY_OR, CC_POLICY_PCR, CC_POLICY_SECRET, HMAC_SESSION_FIRST,
+    HT_POLICY_SESSION, HT_SESSIONS, POLICY_SESSION_FIRST, RC_ATTRIBUTES, RC_AUTH_MISSING,
+    RC_AUTH_UNAVAILABLE, RC_AUTHSIZE, RC_CPHASH, RC_FAILURE, RC_HANDLE, RC_HASH, RC_INSUFFICIENT,
+    RC_MODE, RC_NONCE, RC_NV_UNAVAILABLE, RC_PCR_CHANGED, RC_POLICY_CC, RC_POLICY_FAIL,
     RC_REFERENCE_H0, RC_REFERENCE_S0, RC_RESERVED_BITS, RC_SESSION_HANDLES, RC_SIZE, RC_SYMMETRIC,
-    RC_VALUE, RH_NULL, RS_PW, SE_HMAC, SE_POLICY, SE_TRIAL, in_handle, in_parameter, in_session,
+    RC_TAG, RC_VALUE, RH_NULL, RS_PW, SE_HMAC, SE_POLICY, SE_TRIAL, ST_AUTH_SECRET, ST_VERIFIED,
+    in_handle, in_parameter, in_session,
 };
 use crate::commands;
 use crate::crypto::{DIGEST, hash, hmac, mac, random};
 use crate::da::{Da, Guard};
-use crate::keys::{Entity, trimmed};
+use crate::hash::hierarchy;
+use crate::keys::{Entity, Keys, trimmed};
 use crate::pcr::Pcrs;
 use crate::wire::{end, push_buffer, take, take_slice};
 
@@ -45,6 +57,8 @@ const LEAST_NONCE: usize = 16;
 const CONTINUE: u8 = 0x01;
 /// The longest `pcrDigest`: a `TPM2B_DIGEST` holds the largest digest implemented, SHA-384.
 const MOST_DIGEST: usize = 48;
+/// The longest `TPM2B_NAME`: an algorithm and the largest digest.
+const MOST_NAME: usize = 2 + MOST_DIGEST;
 /// The entries that a `TPM2_PolicyOR` list may have (Part 2 `TPML_DIGEST`).
 const OR_LIST: core::ops::RangeInclusive<u32> = 2..=8;
 
@@ -64,7 +78,7 @@ struct Session {
 
 /// The context of a policy or trial session; the default is that of a new one (Part 3 11.1).
 #[derive(Debug, Default, Clone, Copy)]
-struct Policy {
+pub(crate) struct Policy {
     trial: bool,
     digest: [u8; DIGEST],
     auth_value: AuthValue,
@@ -73,6 +87,8 @@ struct Policy {
     pcr_counter: Option<u32>,
     /// The one command that `TPM2_PolicyCommandCode` allows the session to authorize.
     command_code: Option<u32>,
+    /// The `cpHash` of the one command, with its handles and parameters, that the session may authorize.
+    cp_hash: Option<[u8; DIGEST]>,
 }
 
 /// How a policy wants the entity's `authValue`: `isAuthValueNeeded` and `isPasswordNeeded`, never both.
@@ -101,6 +117,13 @@ impl Policy {
         let mut parts: Vec<&[u8]> = vec![&self.digest, &code];
         parts.extend_from_slice(rest);
         self.digest = hash(&parts);
+    }
+
+    /// `PolicyUpdate()` (Part 3 23.2.3): the command code and the Name, then `policyRef` in a second extend, which is
+    /// made even when it is empty.
+    fn update(&mut self, code: u32, name: &[u8], reference: &[u8]) {
+        self.extend(code, &[name]);
+        self.digest = hash(&[&self.digest, reference]);
     }
 }
 
@@ -148,6 +171,16 @@ fn nonce(n: usize) -> Result<Vec<u8>, u32> {
 fn sized<'a>(from: &mut &'a [u8]) -> Result<&'a [u8], u32> {
     let size = take(from).map(u16::from_be_bytes).ok_or(RC_AUTHSIZE)?;
     take_slice(from, usize::from(size)).ok_or(RC_AUTHSIZE)
+}
+
+/// A `TPM2B` parameter `n` of at most `most` octets.
+fn parameter<'a>(from: &mut &'a [u8], most: usize, n: u32) -> Result<&'a [u8], u32> {
+    let short = in_parameter(RC_INSUFFICIENT, n);
+    let size = usize::from(take(from).map(u16::from_be_bytes).ok_or(short)?);
+    if size > most {
+        return Err(in_parameter(RC_SIZE, n));
+    }
+    take_slice(from, size).ok_or(short)
 }
 
 /// The authorization area: `authorizationSize` and exactly one block for each of the `wanted` handles that need
@@ -283,6 +316,10 @@ impl Sessions {
             None => without_policy()?,
             Some(policy) => {
                 let wanted = entity.policy.as_deref().ok_or(RC_AUTH_UNAVAILABLE)?;
+                // TPM2_PolicySecret is for who knows the authValue (Part 3 23.4).
+                if code == CC_POLICY_SECRET && policy.auth_value == AuthValue::Unused {
+                    return Err(in_session(RC_MODE, n));
+                }
                 // Before the digest, as Part 3 5.6 lists them.
                 if policy.command_code.is_some_and(|bound| bound != code) {
                     return Err(in_session(RC_POLICY_CC, n));
@@ -294,6 +331,10 @@ impl Sessions {
                 // After the digest, as Part 3 5.6 lists them.
                 if policy.pcr_counter.is_some_and(|was| was != pcr_counter) {
                     return Err(RC_PCR_CHANGED);
+                }
+                let other = |bound| bound != hash(&[&code.to_be_bytes(), names, parameters]);
+                if policy.cp_hash.is_some_and(other) {
+                    return Err(in_session(RC_POLICY_FAIL, n));
                 }
                 match policy.auth_value {
                     AuthValue::Unused => &[],
@@ -398,14 +439,19 @@ impl Sessions {
     fn policy(&mut self, command: &mut &[u8]) -> Result<&mut Policy, u32> {
         let handle = take(command).map(u32::from_be_bytes);
         let handle = handle.ok_or(in_handle(RC_INSUFFICIENT, 1))?;
+        self.policy_at(handle, 1)
+    }
+
+    /// The policy or trial session that handle `n` of a command names.
+    pub(crate) fn policy_at(&mut self, handle: u32, n: u32) -> Result<&mut Policy, u32> {
         if handle.to_be_bytes()[0] != HT_POLICY_SESSION {
-            return Err(in_handle(RC_VALUE, 1));
+            return Err(in_handle(RC_VALUE, n));
         }
-        let (slot, _) = self.loaded(handle).ok_or(RC_REFERENCE_H0)?;
+        let (slot, _) = self.loaded(handle).ok_or(RC_REFERENCE_H0 + n - 1)?;
         let session = self.slots.get_mut(slot).and_then(Option::as_mut);
         let policy = session.and_then(|session| session.policy.as_mut());
         // An HMAC session under a policy session's handle.
-        let policy = policy.ok_or(in_handle(RC_HANDLE, 1))?;
+        let policy = policy.ok_or(in_handle(RC_HANDLE, n))?;
         Ok(policy)
     }
 
@@ -504,6 +550,100 @@ impl Sessions {
         }
         policy.digest = [0; DIGEST];
         policy.extend(CC_POLICY_OR, &[&list]);
+        Ok(Vec::new())
+    }
+
+    /// `TPM2_PolicySecret` (Part 3 23.2 and 23.4), once the authorization of the entity has been accepted: `name` is that
+    /// entity's and `handle` the policy session, the second handle. There is no clock, so no ticket is made.
+    pub(crate) fn policy_secret(
+        &mut self,
+        handle: u32,
+        name: &[u8],
+        mut command: &[u8],
+    ) -> Result<Vec<u8>, u32> {
+        let nonce_tpm = self.loaded(handle).map(|(_, s)| s.nonce_tpm.clone());
+        let policy = self.policy_at(handle, 2)?;
+        let nonce = parameter(&mut command, MOST_DIGEST, 1)?;
+        let cp_hash = parameter(&mut command, MOST_DIGEST, 2)?;
+        let reference = parameter(&mut command, MOST_DIGEST, 3)?;
+        let expiration = take(&mut command).map(i32::from_be_bytes);
+        let expiration = expiration.ok_or(in_parameter(RC_INSUFFICIENT, 4))?;
+        end(command)?;
+        // A trial session is not asked (Part 3 23.1).
+        if !policy.trial {
+            if !nonce.is_empty() && nonce_tpm.as_deref() != Some(nonce) {
+                return Err(in_parameter(RC_NONCE, 1));
+            }
+            // Where the Part 4 code cannot compare times it answers so (`PolicyParameterChecks`).
+            if expiration != 0 {
+                return Err(RC_NV_UNAVAILABLE);
+            }
+            if !cp_hash.is_empty() {
+                let bound =
+                    <[u8; DIGEST]>::try_from(cp_hash).map_err(|_| in_parameter(RC_SIZE, 2))?;
+                if policy.cp_hash.is_some_and(|was| was != bound) {
+                    return Err(RC_CPHASH);
+                }
+                policy.cp_hash = Some(bound);
+            }
+        }
+        policy.update(CC_POLICY_SECRET, name, reference);
+        // An empty timeout and the null ticket.
+        let mut out = Vec::new();
+        push_buffer(&mut out, &[]);
+        out.extend_from_slice(&ST_AUTH_SECRET.to_be_bytes());
+        out.extend_from_slice(&RH_NULL.to_be_bytes());
+        push_buffer(&mut out, &[]);
+        Ok(out)
+    }
+
+    /// `TPM2_PolicyAuthorize` (Part 3 23.16, with errata 1.8 2.6.2): a signed digest stands for the one the session has.
+    /// Only the digest starts over; what the assertions before it require is still required.
+    pub(crate) fn policy_authorize(
+        &mut self,
+        mut command: &[u8],
+        keys: &Keys,
+    ) -> Result<Vec<u8>, u32> {
+        let policy = self.policy(&mut command)?;
+        let approved = parameter(&mut command, MOST_DIGEST, 1)?;
+        let reference = parameter(&mut command, MOST_DIGEST, 2)?;
+        let key_sign = parameter(&mut command, MOST_NAME, 3)?;
+        let short = in_parameter(RC_INSUFFICIENT, 4);
+        if u16::from_be_bytes(take(&mut command).ok_or(short)?) != ST_VERIFIED {
+            return Err(in_parameter(RC_TAG, 4));
+        }
+        let owner = hierarchy(&mut command, 4)?;
+        let proof = parameter(&mut command, MOST_DIGEST, 4)?;
+        end(command)?;
+
+        let (alg, digest) = key_sign
+            .split_first_chunk()
+            .ok_or(in_parameter(RC_INSUFFICIENT, 3))?;
+        let size = match u16::from_be_bytes(*alg) {
+            ALG_SHA256 => DIGEST,
+            ALG_SHA384 => MOST_DIGEST,
+            _ => return Err(in_parameter(RC_HASH, 3)),
+        };
+        if digest.len() != size {
+            return Err(in_parameter(RC_SIZE, 3));
+        }
+        if !policy.trial {
+            if approved != policy.digest {
+                return Err(in_parameter(RC_VALUE, 1));
+            }
+            // aHash, with the nameAlg of the key.
+            let signed = if size == DIGEST {
+                hash(&[approved, reference]).to_vec()
+            } else {
+                let parts = Sha384::new().chain_update(approved);
+                parts.chain_update(reference).finalize().to_vec()
+            };
+            if !keys.verified(owner, &signed, key_sign, proof)? {
+                return Err(in_parameter(RC_VALUE, 4));
+            }
+        }
+        policy.digest = [0; DIGEST];
+        policy.update(CC_POLICY_AUTHORIZE, key_sign, reference);
         Ok(Vec::new())
     }
 

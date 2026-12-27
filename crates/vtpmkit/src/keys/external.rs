@@ -16,12 +16,14 @@
 //! (`TPM_RC_AUTH_UNAVAILABLE`), `TPM2_Sign` among them.
 //!
 //! Anyone may load a key of their own into a hierarchy and get its ticket for what that key signed: the ticket says only
-//! that the key with that Name signed the digest. Its HMAC starts with `TPM_ST_VERIFIED`, so it is not the HMAC of a
+//! that the key with that Name signed the digest, and `TPM2_PolicyAuthorize` asks for the Name. Its HMAC starts with `TPM_ST_VERIFIED`, so it is not the HMAC of a
 //! hash-check or creation ticket under the same proof.
 
+use hmac::{Hmac, Mac};
 use p256::EncodedPoint;
 use p256::ecdsa::signature::hazmat::PrehashVerifier;
 use p256::ecdsa::{Signature, VerifyingKey};
+use sha2::Sha256;
 
 use super::{DECRYPT, Keys, Kind, Object, RESTRICTED, SIGN, name_of};
 use crate::codes::{
@@ -30,7 +32,7 @@ use crate::codes::{
     RC_SCHEME, RC_SIGNATURE, RC_SIZE, RC_SYMMETRIC, RC_TYPE, RH_NULL, ST_VERIFIED, in_handle,
     in_parameter,
 };
-use crate::crypto::{DIGEST, hmac};
+use crate::crypto::{DIGEST, mac};
 use crate::da::Guard;
 use crate::hash::hierarchy;
 use crate::wire::{buffer, end, push_buffer, take};
@@ -132,8 +134,8 @@ fn signature(from: &mut &[u8]) -> Result<Scalars, u32> {
 }
 
 /// The HMAC of a `TPMT_TK_VERIFIED` (Part 2 10.7.4).
-fn ticket(proof: &[u8], digest: &[u8], name: &[u8]) -> Result<[u8; DIGEST], u32> {
-    hmac(proof, &[&ST_VERIFIED.to_be_bytes(), digest, name])
+fn ticket(proof: &[u8], digest: &[u8], name: &[u8]) -> Result<Hmac<Sha256>, u32> {
+    mac(proof, &[&ST_VERIFIED.to_be_bytes(), digest, name])
 }
 
 impl Keys {
@@ -146,6 +148,22 @@ impl Keys {
                 ..
             })
         )
+    }
+
+    /// Whether this device made `proof` as the `TPMT_TK_VERIFIED` of `hierarchy` for `digest` and the key `name`. The
+    /// null hierarchy has no such ticket. The two must together be of a length that splits only one way: `digest` as
+    /// long as the digest of the algorithm that `name` starts with, which the caller has checked.
+    pub(crate) fn verified(
+        &self,
+        hierarchy: u32,
+        digest: &[u8],
+        name: &[u8],
+        proof: &[u8],
+    ) -> Result<bool, u32> {
+        let Some(secret) = self.made(hierarchy) else {
+            return Ok(false);
+        };
+        Ok(ticket(&secret, digest, name)?.verify_slice(proof).is_ok())
     }
 
     /// `TPM2_LoadExternal`: `inPrivate`, `inPublic` and `hierarchy`. Returns the response handle and `name`.
@@ -208,7 +226,8 @@ impl Keys {
         let proof = if hierarchy == RH_NULL {
             Vec::new()
         } else {
-            ticket(&self.proof(hierarchy)?, digest, &name)?.to_vec()
+            let made = ticket(&self.proof(hierarchy)?, digest, &name)?;
+            made.finalize().into_bytes().to_vec()
         };
         let mut out = ST_VERIFIED.to_be_bytes().to_vec();
         out.extend_from_slice(&hierarchy.to_be_bytes());
@@ -221,12 +240,14 @@ impl Keys {
 mod tests {
     use ring::rand::SystemRandom;
     use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
-    use sha2::{Digest, Sha256};
+    use sha2::Digest;
 
     use super::*;
     use crate::codes::{RH_ENDORSEMENT, RH_OWNER, RH_PLATFORM};
+    use crate::crypto::hmac;
 
-    /// No command checks a verified ticket, so what its HMAC covers, and under which proof, is checked here.
+    /// What the HMAC of a verified ticket covers, and under which proof: a command shows only that the device agrees
+    /// with itself.
     #[test]
     fn a_verified_ticket_is_the_hmac_of_tag_digest_and_name() {
         let random = SystemRandom::new();

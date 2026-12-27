@@ -232,6 +232,29 @@ impl Nv {
         })
     }
 
+    /// The entity of an index that is the `authHandle` of `TPM2_PolicySecret`: its own `authValue`, under its own Name.
+    pub(crate) fn authorizing(&self, handle: u32) -> Result<Entity, u32> {
+        let index = self.index(handle).ok_or(in_handle(RC_HANDLE, 1))?;
+        Ok(Entity {
+            name: index.name(),
+            auth: index.auth.clone(),
+            policy: None,
+            user_with_auth: true,
+            guard: if index.attributes & NO_DA == 0 {
+                Guard::Counted
+            } else {
+                Guard::Exempt
+            },
+        })
+    }
+
+    /// Whether the handle is of an index whose `authValue` is not for `TPM2_PolicySecret`: one without
+    /// `TPMA_NV_AUTHREAD` (Part 3 23.4).
+    pub(crate) fn auth_read_refused(&self, handle: u32) -> bool {
+        self.index(handle)
+            .is_some_and(|index| index.attributes & AUTHREAD == 0)
+    }
+
     pub(crate) fn define(&mut self, by: u32, mut parameters: &[u8]) -> Result<(), u32> {
         let short = |n| in_parameter(RC_INSUFFICIENT, n);
         let auth = trimmed(buffer(&mut parameters).ok_or(short(1))?);
