@@ -228,7 +228,8 @@ impl Device {
             return Err(RC_AUTH_MISSING);
         }
         // A public key on its own has no authorization of any kind (Part 4 `IsAuthValueAvailable`).
-        if self.keys.is_public_only(handle) {
+        if self.keys.is_public_only(handle) || sequence.is_some() && self.keys.is_public_only(index)
+        {
             return Err(RC_AUTH_UNAVAILABLE);
         }
         let counter = self.pcrs.update_counter();

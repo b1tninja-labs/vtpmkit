@@ -10,6 +10,8 @@
 //! way to a signature, which nothing here needs. With another hierarchy the answer is `TPM_RC_HIERARCHY`, as the library
 //! has it; with the null hierarchy it is `TPM_RC_SIZE` for `inPrivate`, the device taking none but the Empty Buffer.
 //!
+//! `digest` is 32 octets: a longer one, which the library would cut to the order of the curve, is `TPM_RC_SIZE`.
+//!
 //! An external key has no `authValue` or `authPolicy` that can be used, so no command that needs authorization takes it
 //! (`TPM_RC_AUTH_UNAVAILABLE`), `TPM2_Sign` among them.
 //!
@@ -115,17 +117,16 @@ fn scalar(from: &mut &[u8]) -> Result<[u8; DIGEST], u32> {
 /// `r` and `s`.
 type Scalars = ([u8; DIGEST], [u8; DIGEST]);
 
-/// Reads `TPMT_SIGNATURE`: `r` and `s`, or nothing for the null signature.
-fn signature(from: &mut &[u8]) -> Result<Option<Scalars>, u32> {
+/// Reads `TPMT_SIGNATURE` into `r` and `s`. Part 3 20.1 allows no null signature here.
+fn signature(from: &mut &[u8]) -> Result<Scalars, u32> {
     let mut word = || {
         take(from)
             .map(u16::from_be_bytes)
             .ok_or(in_parameter(RC_INSUFFICIENT, 2))
     };
     match word()? {
-        ALG_NULL => Ok(None),
         // The only scheme and hash that are verified.
-        ALG_ECDSA if word()? == ALG_SHA256 => Ok(Some((scalar(from)?, scalar(from)?))),
+        ALG_ECDSA if word()? == ALG_SHA256 => Ok((scalar(from)?, scalar(from)?)),
         _ => Err(in_parameter(RC_SCHEME, 2)),
     }
 }
@@ -191,7 +192,7 @@ impl Keys {
         if digest.len() != DIGEST {
             return Err(in_parameter(RC_SIZE, 1));
         }
-        let signature = signature(&mut from)?;
+        let (r, s) = signature(&mut from)?;
         end(from)?;
         let object = self.object(handle).ok_or(RC_REFERENCE_H0)?;
         let key = match &object.kind {
@@ -200,7 +201,6 @@ impl Keys {
             Kind::Storage(_) | Kind::Sequence(_) => return Err(in_handle(RC_ATTRIBUTES, 1)),
         };
         let bad = in_parameter(RC_SIGNATURE, 2);
-        let (r, s) = signature.ok_or(bad)?;
         // Refuses zero and what is not below the order of the curve.
         let signature = Signature::from_scalars(r, s).map_err(|_| bad)?;
         key.verify_prehash(digest, &signature).map_err(|_| bad)?;

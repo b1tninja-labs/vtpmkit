@@ -365,7 +365,7 @@ fn a_signature_or_digest_of_another_shape_is_refused() {
     for (digest, sig, code) in [
         (sized(&[0; 31]), good.clone(), 0x1D5),
         (sized(&[0; 48]), good.clone(), 0x1D5),
-        (digest.clone(), words(&[0x0010]), BAD_SIGNATURE),
+        (digest.clone(), words(&[0x0010]), 0x2D2),
         // RSASSA, HMAC, and ECDSA with SHA-384.
         (digest.clone(), words(&[0x0014, 0x000B]), 0x2D2),
         (digest.clone(), words(&[0x0005, 0x000B]), 0x2D2),
@@ -632,4 +632,19 @@ fn a_key_with_only_its_public_part_is_not_made_persistent() {
         &persistent,
     );
     assert_eq!(got, Err(0x282));
+}
+
+#[test]
+fn an_external_key_is_refused_as_a_second_handle_too() {
+    let mut device = started();
+    let external = load(&mut device, &Signer::new().public(), OWNER).unwrap();
+    // TPM2_EventSequenceComplete on the null PCR, with the key where the sequence goes.
+    let got = run(
+        &mut device,
+        CommandCode(0x185),
+        &[NULL, external],
+        &[password(), password()],
+        &sized(&[]),
+    );
+    assert_eq!(got, Err(AUTH_UNAVAILABLE));
 }
