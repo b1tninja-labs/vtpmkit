@@ -558,7 +558,8 @@ fn the_event_completion_needs_both_authorizations() {
     // In the wrong order, or a third.
     assert_eq!(with(&[password(b"secret"), password(&[])]), Err(0x9A2));
     let three = [password(&[]), password(b"secret"), password(&[])];
-    assert_eq!(with(&three), Err(0x144));
+    // The third is for no handle, and a password is for nothing else.
+    assert_eq!(with(&three), Err(0xB8B));
     assert_eq!(pcr(&mut device, 0), before);
     let auth = [password(&[]), password(b"secret")];
     run(&mut device, code, &[0, handle], &auth, &sized(b""), 0).unwrap();
@@ -685,9 +686,9 @@ fn a_start_refuses_what_it_cannot_take() {
         let refused = run(&mut device, code, &[], &[], &p, 1);
         assert_eq!(refused, Err(expected), "{p:?}");
     }
-    // It takes no session.
+    // It takes a session that decrypts, which a password is not.
     let refused = run(&mut device, code, &[], &[password(&[])], &good, 1);
-    assert_eq!(refused, Err(0x145));
+    assert_eq!(refused, Err(0x98B));
     assert_eq!(loaded(&mut device), []);
     assert!(start_with(&mut device, &[1; 48], SHA256_ID).is_ok());
 }

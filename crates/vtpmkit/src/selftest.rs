@@ -12,7 +12,7 @@ use p256::ecdsa::{Signature, SigningKey};
 use sha2::{Digest, Sha384};
 
 use crate::codes::{
-    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_HMAC, ALG_KEYEDHASH, ALG_SHA256, ALG_SHA384,
+    ALG_AES, ALG_CFB, ALG_ECC, ALG_ECDSA, ALG_HMAC, ALG_KEYEDHASH, ALG_SHA256, ALG_SHA384, ALG_XOR,
     RC_FAILURE, RC_INSUFFICIENT, RC_NEEDS_TEST, RC_SIZE, RC_SUCCESS, RC_VALUE, in_parameter,
 };
 use crate::crypto::{cfb, hash, hmac};
@@ -79,10 +79,12 @@ const TESTS: [Test; 5] = [
 ];
 
 /// Which test covers each algorithm that the device reports, in identifier order.
-const COVERS: [(u16, Test); 8] = [
+const COVERS: [(u16, Test); 9] = [
     (ALG_HMAC, Test::Hmac),
     (ALG_AES, Test::Cfb),
     (ALG_KEYEDHASH, Test::Hmac),
+    // The XOR mask is `KDFa`, which is HMAC.
+    (ALG_XOR, Test::Hmac),
     (ALG_SHA256, Test::Sha256),
     (ALG_SHA384, Test::Sha384),
     (ALG_ECDSA, Test::Ecdsa),

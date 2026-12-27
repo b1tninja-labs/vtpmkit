@@ -6,8 +6,10 @@ need no hardware. It is not a hardware TPM, claims no conformance, and protects 
 It implements fifty-seven commands: `TPM2_Startup` and `Shutdown`; `TPM2_GetCapability` for its algorithms, handles,
 commands, PCR banks and properties, ECC curves and the TPM properties of things it has; `TPM2_SelfTest`,
 `IncrementalSelfTest` and `GetTestResult` (software known-answer tests, run only when asked), `TestParms` and
-`StirRandom` (mixed into what `GetRandom` returns); `TPM2_PCR_Read`, `PCR_Extend`, `PCR_Event` and `PCR_Reset` on SHA-256 and
-SHA-384 banks; unbound HMAC, policy and trial sessions (`TPM2_StartAuthSession`, `TPM2_FlushContext`);
+`StirRandom` (mixed into what `GetRandom` returns); `TPM2_PCR_Read`, `PCR_Extend`, `PCR_Event` and `PCR_Reset` on
+SHA-256 and SHA-384 banks; unsalted HMAC, policy and trial sessions (`TPM2_StartAuthSession`, `TPM2_FlushContext`), bound
+to an entity or not, with parameter encryption (AES-128-CFB or XOR; there is no salted session, since the device has no
+key to decrypt a salt with, and no audit session);
 `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`, `PolicyOR`, `PolicyRestart` and
 `PolicyGetDigest`;
 `TPM2_PolicySecret` (no expiration: there is no clock, so no ticket) and `PolicyAuthorize`;

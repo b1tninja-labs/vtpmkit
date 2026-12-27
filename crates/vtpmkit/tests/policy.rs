@@ -388,7 +388,13 @@ fn the_policy_commands_take_only_a_policy_session() {
         let tag = SessionsTag::Sessions;
         let auth = [password(&[])];
         let audited = exchange(&mut device, tag, code, &[policy.handle], &auth, &[], 0);
-        assert_eq!(audited.map(|_| ()), Err(ResponseCode(0x145)));
+        // TPM2_PolicyGetDigest takes a session that encrypts, which a password is not.
+        let expected = if code == CommandCode::POLICY_GET_DIGEST {
+            0x98B
+        } else {
+            0x145
+        };
+        assert_eq!(audited.map(|_| ()), Err(ResponseCode(expected)));
     }
     assert_eq!(digest(&mut device, policy.handle).unwrap(), [0; 32]);
 }
@@ -1000,8 +1006,9 @@ fn a_badly_formed_policy_pcr_is_refused_and_changes_nothing() {
     assert_eq!(unloaded, Err(ResponseCode::REFERENCE_H0));
     let auth = [password(&[])];
     let tag = SessionsTag::Sessions;
+    // A session may decrypt the pcrDigest, which a password does not.
     let audited = exchange(&mut device, tag, code, &[session.handle], &auth, &good, 0);
-    assert_eq!(audited.map(|_| ()), Err(ResponseCode(0x145)));
+    assert_eq!(audited.map(|_| ()), Err(ResponseCode(0x98B)));
 }
 
 const SIGN_CODE: u32 = 0x0000_015D;

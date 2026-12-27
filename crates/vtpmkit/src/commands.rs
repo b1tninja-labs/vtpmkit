@@ -47,6 +47,16 @@ impl Command {
     pub(crate) const fn cca(&self) -> u32 {
         self.code | self.attributes
     }
+
+    /// The handles in the command's handle area.
+    pub(crate) const fn handle_count(&self) -> u32 {
+        self.attributes >> 25 & 7
+    }
+
+    /// Whether the response has a handle.
+    pub(crate) const fn has_response_handle(&self) -> bool {
+        self.attributes & R_HANDLE != 0
+    }
 }
 
 const fn open(code: u32, attributes: u32) -> Command {

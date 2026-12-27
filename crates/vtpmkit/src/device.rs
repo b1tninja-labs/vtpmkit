@@ -22,19 +22,19 @@
 //! - Part 3 23.2, 23.4 and 23.16 (`TPM2_PolicySecret`, `TPM2_PolicyAuthorize`, in `session.rs`).
 //! - Part 3 10.2 to 10.4 (self tests, in `selftest.rs`), 16.2 and 30.3 (`TPM2_StirRandom`, `TestParms`, in
 //!   `params.rs`).
+//! - Part 1 19.6, 19.8 and 21 and Part 3 5.5 to 5.7 and 11.1 (bound sessions and parameter encryption, in `session.rs`
+//!   and `param.rs`).
 //! - Part 2 Tables 23, 101, 113 and 119 for layouts; values are in `codes.rs`.
 //!
 //! Gaps against those clauses, all deliberate for now:
 //!
-//! - A session only authorizes (`TPM2_PCR_Extend`, `PCR_Event`, `PCR_Reset`, the key commands of `keys.rs`, the NV commands of
-//!   `nv.rs`, those of `hierarchy.rs` and `da.rs`, `TPM2_EvictControl`, `TPM2_PolicySecret` and the sequence commands): elsewhere a sessions tag is
-//!   refused with `TPM_RC_AUTH_CONTEXT`,
-//!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
-//!   SHA-256 only, as are policy and trial sessions; there is no parameter encryption (see `session.rs`).
+//! - Sessions are unsalted and SHA-256 only; they may be bound, and may encrypt parameters with AES-128-CFB or XOR (see
+//!   `session.rs` and `param.rs`). There is no audit session, so a command with no handle to authorize and no parameter
+//!   to encrypt refuses a sessions tag with `TPM_RC_AUTH_CONTEXT`.
 //! - The only policy assertions are `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`,
-//!   `PolicyOR`, `PolicySecret` and `PolicyAuthorize`, and only a signing key or a
-//!   sealed data object can have an `authPolicy`: storage parents, NV indexes, PCRs and the hierarchies take no policy. No policy command
-//!   takes an audit or decrypt session.
+//!   `PolicyOR`, `PolicySecret` and `PolicyAuthorize`, and only a signing key or a sealed data object can have an
+//!   `authPolicy`: storage parents, NV indexes, PCRs and the hierarchies take no policy. No policy command takes an
+//!   audit or decrypt session.
 //! - No endorsementAuth, hierarchy policy (so no lockoutPolicy) or `TPM2_HierarchyControl`.
 //! - No clock: dictionary attack recovery happens only as [`Device::time_passed`] says that time has.
 //! - PCR banks cannot be reallocated.
@@ -60,19 +60,20 @@ use crate::codes::{
     CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART, CC_POLICY_SECRET, CC_READ_PUBLIC,
     CC_SELF_TEST, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN, CC_SIGN,
     CC_START_AUTH_SESSION, CC_STARTUP, CC_STIR_RANDOM, CC_TEST_PARMS, CC_UNSEAL,
-    CC_VERIFY_SIGNATURE, HT_NV_INDEX, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING,
-    RC_AUTH_UNAVAILABLE, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_DISABLED, RC_FAILURE,
-    RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_ENDORSEMENT, RH_LOCKOUT, RH_NULL,
-    RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE,
-    in_handle, in_parameter,
+    CC_VERIFY_SIGNATURE, HT_NV_INDEX, HT_PERSISTENT, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT,
+    RC_AUTH_MISSING, RC_AUTH_UNAVAILABLE, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE,
+    RC_DISABLED, RC_FAILURE, RC_HANDLE, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE,
+    RH_ENDORSEMENT, RH_LOCKOUT, RH_NULL, RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND,
+    ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle, in_parameter,
 };
-use crate::commands;
+use crate::commands::{self, Command};
 use crate::crypto::random;
 use crate::da::{Da, Guard};
 use crate::hash;
 use crate::hierarchy::Hierarchies;
 use crate::keys::{Entity, Keys, Output};
 use crate::nv::{Access, Nv};
+use crate::param;
 use crate::params::{self, Stirred};
 use crate::pcr::{self, Pcrs};
 use crate::selftest::SelfTests;
@@ -110,6 +111,8 @@ struct Named {
     entity: Entity,
     /// The second handle, or zero.
     index: u32,
+    /// The Name of a second handle that needs no authorization, which `cpHash` takes too.
+    names: Vec<u8>,
     /// The entity of a second handle that needs authorization too.
     sequence: Option<Entity>,
 }
@@ -200,13 +203,18 @@ impl Device {
             return self.authorized(tag, code, rest);
         }
         if tag == ST_SESSIONS {
-            return Err(RC_AUTH_CONTEXT);
+            return self.open_with_sessions(row, rest);
         }
+        self.open(code, rest).map(Reply::Plain)
+    }
+
+    /// A command none of whose handles needs authorization.
+    fn open(&mut self, code: u32, rest: &[u8]) -> Result<Vec<u8>, u32> {
         match code {
             CC_STARTUP => self.startup(rest),
             CC_SHUTDOWN => self.shutdown(rest),
             CC_PCR_READ => self.pcrs.read(rest),
-            CC_START_AUTH_SESSION => self.sessions.start(rest),
+            CC_START_AUTH_SESSION => self.start_auth_session(rest),
             CC_FLUSH_CONTEXT => self.flush(rest),
             CC_NV_READ_PUBLIC => self.nv.read_public(rest),
             CC_READ_PUBLIC => self.keys.read_public(rest),
@@ -242,7 +250,82 @@ impl Device {
             // A row of the table with no arm here.
             _ => Err(RC_COMMAND_CODE),
         }
-        .map(Reply::Plain)
+    }
+
+    /// A command none of whose handles needs authorization, with sessions that decrypt or encrypt. One with nothing to
+    /// do either to takes none here, since there are no audit sessions.
+    fn open_with_sessions(&mut self, row: &Command, mut rest: &[u8]) -> Result<Reply, u32> {
+        if param::sized(row.code) == (false, false) {
+            return Err(RC_AUTH_CONTEXT);
+        }
+        let mut handles = Vec::new();
+        let mut names = Vec::new();
+        for n in 1..=row.handle_count() {
+            let handle = take(&mut rest).ok_or(in_handle(RC_INSUFFICIENT, n))?;
+            handles.extend_from_slice(&handle);
+            names.extend(self.name_of(u32::from_be_bytes(handle)));
+        }
+        let counter = self.pcrs.update_counter();
+        let (authorizations, parameters) =
+            self.sessions
+                .authorize(&mut rest, row.code, &[], &names, counter, &mut self.da)?;
+        handles.extend_from_slice(&parameters);
+        let mut reply = self.open(row.code, &handles)?;
+        let at = if row.has_response_handle() { 4 } else { 0 };
+        let mut parameters = reply.split_off(at.min(reply.len()));
+        let sessions = self
+            .sessions
+            .respond(authorizations, row.code, &mut parameters)?;
+        reply.extend_from_slice(&length(parameters.len()).to_be_bytes());
+        reply.extend(parameters);
+        reply.extend(sessions);
+        Ok(Reply::Authorized(reply))
+    }
+
+    /// The Name of what a handle names: of an object or an index its own, else the handle. What names nothing is
+    /// answered by the command.
+    fn name_of(&self, handle: u32) -> Vec<u8> {
+        let name = match handle.to_be_bytes()[0] {
+            HT_NV_INDEX => self.nv.name_of(handle),
+            HT_TRANSIENT | HT_PERSISTENT => self.keys.object_entity(handle, 1).ok().map(|e| e.name),
+            _ => None,
+        };
+        name.unwrap_or_else(|| handle.to_be_bytes().to_vec())
+    }
+
+    /// `TPM2_StartAuthSession`, whose `bind` handle may name any entity with an `authValue`.
+    fn start_auth_session(&mut self, command: &[u8]) -> Result<Vec<u8>, u32> {
+        let handle = |at: usize| {
+            let octets = command.get(at..).and_then(<[u8]>::first_chunk);
+            octets.map(|o| u32::from_be_bytes(*o))
+        };
+        // The first handle is answered for first.
+        let bind = match (handle(0), handle(4)) {
+            (Some(RH_NULL), Some(bind)) if bind != RH_NULL => Some(self.bind_entity(bind)?),
+            _ => None,
+        };
+        self.sessions.start(command, bind.as_ref())
+    }
+
+    /// The entity of a `bind` handle (`TPMI_DH_ENTITY`), the second handle.
+    fn bind_entity(&self, handle: u32) -> Result<Entity, u32> {
+        let unknown = in_handle(RC_HANDLE, 2);
+        match handle.to_be_bytes()[0] {
+            HT_NV_INDEX => self.nv.authorizing(handle).map_err(|_| unknown),
+            // A public key on its own has no authValue to bind to (Part 3 11.1 actions).
+            HT_TRANSIENT | HT_PERSISTENT => {
+                let entity = self.keys.object_entity(handle, 2)?;
+                if self.keys.is_public_only(handle) {
+                    return Err(unknown);
+                }
+                Ok(entity)
+            }
+            _ if handle < pcr::COUNT => Ok(pcr_entity(handle)),
+            _ if matches!(handle, RH_OWNER | RH_ENDORSEMENT | RH_PLATFORM | RH_LOCKOUT) => {
+                self.hierarchies.entity(handle, &[handle])
+            }
+            _ => Err(in_handle(RC_VALUE, 2)),
+        }
     }
 
     /// A command whose first handle needs authorization. The NV commands on an index have a second handle, which does
@@ -254,6 +337,7 @@ impl Device {
         let Named {
             entity,
             index,
+            names,
             sequence,
         } = self.named(tag, code, handle, &mut rest)?;
         if tag != ST_SESSIONS {
@@ -269,10 +353,10 @@ impl Device {
         }
         let counter = self.pcrs.update_counter();
         let entities: Vec<Entity> = std::iter::once(entity).chain(sequence).collect();
-        let mut authorizations =
+        let (mut authorizations, parameters) =
             self.sessions
-                .authorize(&mut rest, code, &entities, counter, &mut self.da)?;
-        let output = self.run_authorized(code, handle, index, rest)?;
+                .authorize(&mut rest, code, &entities, &names, counter, &mut self.da)?;
+        let mut output = self.run_authorized(code, handle, index, &parameters)?;
         // An orderly index's data is part of what Shutdown saved (Part 3 9.4).
         if matches!(code, CC_NV_WRITE | CC_NV_SET_BITS | CC_NV_EXTEND) && self.nv.is_orderly(index)
         {
@@ -284,18 +368,16 @@ impl Device {
                 first.rekey(self.hierarchies.auth(handle));
             }
         }
+        let sessions = self
+            .sessions
+            .respond(authorizations, code, &mut output.parameters)?;
         // The response handle, parameterSize, the parameters and the sessions.
         let mut reply = output
             .handle
             .map_or_else(Vec::new, |h| h.to_be_bytes().to_vec());
         reply.extend_from_slice(&length(output.parameters.len()).to_be_bytes());
         reply.extend_from_slice(&output.parameters);
-        for authorization in authorizations {
-            let session = self
-                .sessions
-                .acknowledge(authorization, code, &output.parameters)?;
-            reply.extend_from_slice(&session);
-        }
+        reply.extend_from_slice(&sessions);
         Ok(Reply::Authorized(reply))
     }
 
@@ -313,6 +395,7 @@ impl Device {
         };
         // The second handle of a command that has one.
         let mut index = 0;
+        let mut names = Vec::new();
         let mut sequence = None;
         let entity = match (code, access) {
             (_, Some(access)) => {
@@ -324,7 +407,9 @@ impl Device {
                 if tag != ST_SESSIONS {
                     return Err(RC_AUTH_MISSING);
                 }
-                self.nv.entity(handle, index, access, &self.hierarchies)?
+                let entity = self.nv.entity(handle, index, access, &self.hierarchies)?;
+                names = self.name_of(index);
+                entity
             }
             // The Name of a PCR is its handle, and its authValue is empty (PTP 1.05 4.6).
             (CC_PCR_EXTEND | CC_PCR_EVENT | CC_EVENT_SEQUENCE_COMPLETE, _)
@@ -344,32 +429,32 @@ impl Device {
                 return Err(in_handle(RC_VALUE, 1));
             }
             (CC_POLICY_SECRET, _) => {
-                let mut entity = self.secret_entity(handle)?;
+                let entity = self.secret_entity(handle)?;
                 index = take(rest)
                     .map(u32::from_be_bytes)
                     .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
                 self.sessions.policy_at(index, 2)?;
                 // A session's Name is its handle, and it is in cpHash.
-                entity.name.extend_from_slice(&index.to_be_bytes());
+                names = index.to_be_bytes().to_vec();
                 entity
             }
             // The one command here that takes the ADMIN role. The parent needs no authorization.
             (CC_OBJECT_CHANGE_AUTH, _) => {
-                let mut entity = self.keys.admin_entity(handle)?;
+                let entity = self.keys.admin_entity(handle)?;
                 index = take(rest)
                     .map(u32::from_be_bytes)
                     .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
-                entity.name.extend(self.keys.object_entity(index, 2)?.name);
+                names = self.keys.object_entity(index, 2)?.name;
                 entity
             }
             (CC_CREATE_PRIMARY, _) => self.hierarchies.entity(handle, &[RH_OWNER])?,
             (CC_EVICT_CONTROL, _) => {
-                let mut entity = self.hierarchies.entity(handle, &[RH_OWNER, RH_PLATFORM])?;
+                let entity = self.hierarchies.entity(handle, &[RH_OWNER, RH_PLATFORM])?;
                 index = take(rest)
                     .map(u32::from_be_bytes)
                     .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
                 // The object needs no authorization, but its Name is in cpHash (Part 1 18.7).
-                entity.name.extend(self.keys.object_entity(index, 2)?.name);
+                names = self.keys.object_entity(index, 2)?.name;
                 entity
             }
             (CC_NV_DEFINE_SPACE | CC_NV_GLOBAL_WRITE_LOCK, _) => {
@@ -389,6 +474,7 @@ impl Device {
         Ok(Named {
             entity,
             index,
+            names,
             sequence,
         })
     }

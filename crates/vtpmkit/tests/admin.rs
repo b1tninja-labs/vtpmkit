@@ -25,7 +25,8 @@ const SHA384: u16 = 0x000C;
 const ECDSA: u16 = 0x0018;
 const ECC: u16 = 0x0023;
 const CFB: u16 = 0x0043;
-const ALL: [u16; 8] = [HMAC, AES, KEYEDHASH, SHA256, SHA384, ECDSA, ECC, CFB];
+const XOR: u16 = 0x000A;
+const ALL: [u16; 9] = [HMAC, AES, KEYEDHASH, XOR, SHA256, SHA384, ECDSA, ECC, CFB];
 
 fn send(device: &mut Device, code: u32, parameters: &[u8]) -> Result<Vec<u8>, u32> {
     let size = u32::try_from(10 + parameters.len()).unwrap();
@@ -97,10 +98,10 @@ fn an_incremental_test_takes_what_it_is_asked_and_says_what_is_left() {
     // AES brings CFB, which is its test.
     assert_eq!(
         incremental(&mut device, &[AES]),
-        [HMAC, KEYEDHASH, SHA256, SHA384, ECDSA, ECC]
+        [HMAC, KEYEDHASH, XOR, SHA256, SHA384, ECDSA, ECC]
     );
     assert_eq!(
-        incremental(&mut device, &[KEYEDHASH, ECC]),
+        incremental(&mut device, &[KEYEDHASH, XOR, ECC]),
         [SHA256, SHA384]
     );
     assert_eq!(result(&mut device), NEEDS_TEST);
@@ -137,7 +138,7 @@ fn a_bad_request_for_a_test_tests_nothing() {
     }
     assert_eq!(incremental(&mut device, &[]), ALL);
     // The longest list is taken.
-    assert_eq!(incremental(&mut device, &[SHA256; 64]).len(), 7);
+    assert_eq!(incremental(&mut device, &[SHA256; 64]).len(), 8);
 }
 
 #[test]

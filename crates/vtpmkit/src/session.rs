@@ -1,4 +1,5 @@
-//! Authorization: the password session, and HMAC and policy sessions that are unbound and unsalted.
+//! Authorization: the password session, and HMAC and policy sessions, unbound or bound, that are unsalted; with them
+//! parameter encryption (`param.rs`).
 //!
 //! Basis: Library Rev 01.59 Part 1 18.7 and 18.8 (`cpHash`, `rpHash`), 19.6 (nonces, the HMAC, its omission with an empty
 //! key, termination), Part 3 5.5, 5.6, 11.1 (`TPM2_StartAuthSession`) and 28.4 (`TPM2_FlushContext`).
@@ -26,6 +27,23 @@
 //!
 //! A wrong `authValue`, as a password or in an HMAC, is counted by `da.rs` for what it protects.
 //!
+//! A session started with a `bind` entity has `sessionKey = KDFa(SHA-256, authValue, "ATH", nonceTPM, nonceCaller)`,
+//! also for an empty `authValue` (Part 1 19.6.10). An HMAC session then leaves the `authValue` out of the HMAC key when
+//! it authorizes the entity whose Name and `authValue` are, at that command, those it was bound to; a change of either
+//! (`TPM2_HierarchyChangeAuth`, the first write of an NV index) ends that. A policy session is never bound and takes the
+//! `authValue` only if its policy asks. A session bound to an entity under dictionary attack protection is under it in
+//! every use (19.8): it is refused in lockout, and a wrong HMAC is counted whatever it was used on; bound to
+//! lockoutAuth, against lockoutAuth.
+//!
+//! Besides one session for each handle that needs authorization, a command may have others, up to three in all, that
+//! only decrypt the first command parameter or encrypt the first response parameter. Such a session proves its
+//! `sessionKey` with an HMAC like any other, and the first authorization's command HMAC takes in its `nonceTPM` (19.6.5).
+//! `sessionValue` (21.1) is `sessionKey`, with the `authValue` of the entity the session authorizes, bound or not, policy
+//! or not. An unbound session that authorizes nothing, or an entity without a password, has an empty `sessionValue`: its
+//! encryption hides nothing from who sees the nonces. Audit sessions are not implemented.
+//!
+//! Salted sessions are not implemented: they need a decryption key, which the device does not have.
+//!
 //! The counter is that of `pcr.rs`: a change to PCR 16 or 21 to 23 does not advance it, so a session outlives one even
 //! when its policy covers that PCR (Part 1 17.9, PTP 1.05 Table 6).
 
@@ -33,20 +51,21 @@ use hmac::Mac;
 use sha2::{Digest, Sha384};
 
 use crate::codes::{
-    ALG_NULL, ALG_SHA256, ALG_SHA384, CC_OBJECT_CHANGE_AUTH, CC_POLICY_AUTH_VALUE,
-    CC_POLICY_AUTHORIZE, CC_POLICY_COMMAND_CODE, CC_POLICY_OR, CC_POLICY_PCR, CC_POLICY_SECRET,
-    HMAC_SESSION_FIRST, HT_POLICY_SESSION, HT_SESSIONS, POLICY_SESSION_FIRST, RC_ATTRIBUTES,
-    RC_AUTH_MISSING, RC_AUTH_TYPE, RC_AUTH_UNAVAILABLE, RC_AUTHSIZE, RC_CPHASH, RC_FAILURE,
-    RC_HANDLE, RC_HASH, RC_INSUFFICIENT, RC_MODE, RC_NONCE, RC_NV_UNAVAILABLE, RC_PCR_CHANGED,
-    RC_POLICY_CC, RC_POLICY_FAIL, RC_REFERENCE_H0, RC_REFERENCE_S0, RC_RESERVED_BITS,
-    RC_SESSION_HANDLES, RC_SIZE, RC_SYMMETRIC, RC_TAG, RC_VALUE, RH_NULL, RS_PW, SE_HMAC,
-    SE_POLICY, SE_TRIAL, ST_AUTH_SECRET, ST_VERIFIED, in_handle, in_parameter, in_session,
+    ALG_SHA256, ALG_SHA384, CC_OBJECT_CHANGE_AUTH, CC_POLICY_AUTH_VALUE, CC_POLICY_AUTHORIZE,
+    CC_POLICY_COMMAND_CODE, CC_POLICY_OR, CC_POLICY_PCR, CC_POLICY_SECRET, HMAC_SESSION_FIRST,
+    HT_POLICY_SESSION, HT_SESSIONS, POLICY_SESSION_FIRST, RC_ATTRIBUTES, RC_AUTH_MISSING,
+    RC_AUTH_TYPE, RC_AUTH_UNAVAILABLE, RC_AUTHSIZE, RC_CPHASH, RC_FAILURE, RC_HANDLE, RC_HASH,
+    RC_INSUFFICIENT, RC_MODE, RC_NONCE, RC_NV_UNAVAILABLE, RC_PCR_CHANGED, RC_POLICY_CC,
+    RC_POLICY_FAIL, RC_REFERENCE_H0, RC_REFERENCE_S0, RC_RESERVED_BITS, RC_SESSION_HANDLES,
+    RC_SIZE, RC_SYMMETRIC, RC_TAG, RC_VALUE, RH_NULL, RS_PW, SE_HMAC, SE_POLICY, SE_TRIAL,
+    ST_AUTH_SECRET, ST_VERIFIED, in_handle, in_parameter, in_session,
 };
 use crate::commands;
-use crate::crypto::{DIGEST, hash, hmac, mac, random};
+use crate::crypto::{DIGEST, hash, hmac, kdfa, mac, random};
 use crate::da::{Da, Guard};
 use crate::hash::hierarchy;
 use crate::keys::{Entity, Keys, trimmed};
+use crate::param::{self, Symmetric};
 use crate::pcr::Pcrs;
 use crate::wire::{end, push_buffer, take, take_slice};
 
@@ -55,6 +74,12 @@ pub(crate) const SLOTS: usize = 3;
 /// The least `nonceCaller` that `TPM2_StartAuthSession` takes (Part 3 11.1).
 const LEAST_NONCE: usize = 16;
 const CONTINUE: u8 = 0x01;
+/// `auditExclusive`, `auditReset` and `audit`.
+const AUDIT: u8 = 0x86;
+const DECRYPT: u8 = 0x20;
+const ENCRYPT: u8 = 0x40;
+/// The sessions that a command may have (Part 3 5.5).
+const MOST_SESSIONS: usize = 3;
 /// The longest `pcrDigest`: a `TPM2B_DIGEST` holds the largest digest implemented, SHA-384.
 const MOST_DIGEST: usize = 48;
 /// The longest `TPM2B_NAME`: an algorithm and the largest digest.
@@ -68,12 +93,34 @@ pub(crate) struct Sessions {
     slots: [Option<Session>; SLOTS],
 }
 
-#[derive(Debug)]
 struct Session {
     /// Its length is the session's nonce size.
     nonce_tpm: Vec<u8>,
     /// Nothing for an HMAC session.
     policy: Option<Policy>,
+    /// `sessionKey`: empty for an unbound session.
+    key: Vec<u8>,
+    /// The entity an HMAC session is bound to.
+    bound: Option<Bound>,
+    /// What protects the `authValue` of the `bind` entity, which every use of the session is then under.
+    bind_guard: Guard,
+    symmetric: Option<Symmetric>,
+}
+
+/// The Name and `authValue` of the bind entity as the session started.
+struct Bound {
+    name: Vec<u8>,
+    auth: Vec<u8>,
+}
+
+/// Says nothing of the session key or of the bound `authValue`.
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("policy", &self.policy)
+            .field("symmetric", &self.symmetric)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The context of a policy or trial session; the default is that of a new one (Part 3 11.1).
@@ -127,7 +174,7 @@ impl Policy {
     }
 }
 
-/// An authorization that has been checked and not yet acknowledged.
+/// A session of a command that has been checked and not yet acknowledged.
 pub(crate) enum Authorization {
     Password,
     Hmac {
@@ -136,20 +183,43 @@ pub(crate) enum Authorization {
         /// Made before the command runs, so that a failing random source changes nothing.
         next_nonce: Vec<u8>,
         attributes: u8,
-        /// The caller sent an HMAC, so the response carries one.
+        /// The caller sent an HMAC, or the key is not empty, so the response carries one.
         with_hmac: bool,
         /// The HMAC key of the command, which is also that of the response (Part 3 5.9).
         key: Vec<u8>,
+        /// `sessionValue`, for parameter encryption.
+        value: Vec<u8>,
+        /// The octets of `sessionKey` at the start of both.
+        session_key: usize,
+        /// The entity's `authValue` is in `key`.
+        include_auth: bool,
     },
 }
 
 impl Authorization {
     /// For a command that changed the `authValue` that authorized it: the response HMAC uses the new one (Part 3 24.6 and
-    /// 24.8), and is left out only if it and the command's HMAC are both empty.
+    /// 24.8) if the command's used the old one, and is left out only if it and the command's HMAC are both empty.
     pub(crate) fn rekey(&mut self, auth: &[u8]) {
-        if let Self::Hmac { key, with_hmac, .. } = self {
-            auth.clone_into(key);
-            *with_hmac |= !auth.is_empty();
+        if let Self::Hmac {
+            key,
+            session_key,
+            include_auth,
+            with_hmac,
+            ..
+        } = self
+        {
+            if *include_auth {
+                key.truncate(*session_key);
+                key.extend_from_slice(auth);
+            }
+            *with_hmac |= !key.is_empty();
+        }
+    }
+
+    fn attributes(&self) -> u8 {
+        match self {
+            Self::Password => CONTINUE,
+            Self::Hmac { attributes, .. } => *attributes,
         }
     }
 }
@@ -183,9 +253,8 @@ fn parameter<'a>(from: &mut &'a [u8], most: usize, n: u32) -> Result<&'a [u8], u
     take_slice(from, size).ok_or(short)
 }
 
-/// The authorization area: `authorizationSize` and exactly one block for each of the `wanted` handles that need
-/// authorization, in their order. Audit and encryption sessions are not implemented.
-fn blocks<'a>(from: &mut &'a [u8], wanted: usize) -> Result<Vec<Block<'a>>, u32> {
+/// The authorization area: `authorizationSize` and one to three session blocks.
+fn blocks<'a>(from: &mut &'a [u8]) -> Result<Vec<Block<'a>>, u32> {
     let size = take(from).map(u32::from_be_bytes).ok_or(RC_AUTHSIZE)?;
     // At least a handle, an empty nonce, the attributes and an empty value (Part 3 5.5).
     let mut area = usize::try_from(size)
@@ -193,26 +262,29 @@ fn blocks<'a>(from: &mut &'a [u8], wanted: usize) -> Result<Vec<Block<'a>>, u32>
         .filter(|n| *n >= 9)
         .and_then(|n| take_slice(from, n))
         .ok_or(RC_AUTHSIZE)?;
-    let mut blocks: Vec<Block<'a>> = Vec::with_capacity(wanted);
-    while blocks.len() < wanted && !area.is_empty() {
-        let block = Block {
+    let mut blocks = Vec::with_capacity(MOST_SESSIONS);
+    while !area.is_empty() {
+        if blocks.len() == MOST_SESSIONS {
+            return Err(RC_AUTHSIZE);
+        }
+        blocks.push(Block {
             handle: u32::from_be_bytes(take(&mut area).ok_or(RC_AUTHSIZE)?),
             nonce: sized(&mut area)?,
             attributes: u8::from_be_bytes(take(&mut area).ok_or(RC_AUTHSIZE)?),
             hmac: sized(&mut area)?,
-        };
-        // Only the password session may stand twice (Part 4 `RetrieveSessionData`).
-        if block.handle != RS_PW && blocks.iter().any(|b| b.handle == block.handle) {
-            return Err(in_session(RC_HANDLE, 2));
-        }
-        blocks.push(block);
+        });
     }
-    if !area.is_empty() {
-        Err(RC_AUTHSIZE)
-    } else if blocks.len() < wanted {
-        Err(RC_AUTH_MISSING)
-    } else {
-        Ok(blocks)
+    Ok(blocks)
+}
+
+/// The dictionary attack protection that a wrong HMAC meets (Part 4 `IncrementLockout`): a session bound to lockoutAuth
+/// counts against it, and one bound to a protected entity counts whatever it authorizes.
+const fn counted(bind: Guard, entity: Guard, include_auth: bool) -> Guard {
+    match (bind, entity) {
+        (Guard::Lockout, _) | (Guard::Counted, Guard::Lockout) => Guard::Lockout,
+        (Guard::Counted, _) => Guard::Counted,
+        (Guard::Exempt, entity) if include_auth => entity,
+        (Guard::Exempt, _) => Guard::Exempt,
     }
 }
 
@@ -226,155 +298,320 @@ fn auth_value(entity: &Entity, admin: bool, n: u32) -> Result<&[u8], u32> {
     }
 }
 
+/// What the command HMAC of a session takes in, besides the session's own `nonceTPM`.
+struct Signed<'a> {
+    cp_hash: [u8; DIGEST],
+    /// `nonceTPMdecrypt` and `nonceTPMencrypt`, for the first authorization session (Part 1 19.6.5).
+    nonces: &'a [u8],
+}
+
+/// Checks the HMAC of a block with `key`; an empty one stands for the right one only when the key is empty. Returns
+/// whether there was one to check.
+fn verified(
+    block: &Block<'_>,
+    key: &[u8],
+    nonce_tpm: &[u8],
+    signed: &Signed<'_>,
+) -> Result<Option<bool>, u32> {
+    if block.hmac.is_empty() && key.is_empty() {
+        return Ok(Some(false));
+    }
+    let parts: [&[u8]; 5] = [
+        &signed.cp_hash,
+        block.nonce,
+        nonce_tpm,
+        signed.nonces,
+        &[block.attributes],
+    ];
+    Ok(mac(key, &parts)?
+        .verify_slice(block.hmac)
+        .ok()
+        .map(|()| true))
+}
+
 impl Sessions {
-    /// Checks the authorization of a command on the `entities` of its handles that need it; `from` is left at the
-    /// parameters. `cpHash` takes the entities' Names one after the other.
+    /// Checks the sessions of a command: one for each of the `entities` of its handles that need authorization, in their
+    /// order, and any that only encrypt or decrypt. `cpHash` takes the entities' Names, then `names`, those of the other
+    /// handles. Returns the sessions and the parameters, the first of them decrypted if a session says so; `from` is left
+    /// at the parameters as they were sent.
     pub(crate) fn authorize(
         &self,
         from: &mut &[u8],
         code: u32,
         entities: &[Entity],
+        names: &[u8],
         pcr_counter: u32,
         da: &mut Da,
-    ) -> Result<Vec<Authorization>, u32> {
-        let blocks = blocks(from, entities.len())?;
-        let names: Vec<u8> = entities.iter().flat_map(|e| e.name.clone()).collect();
-        (1..)
-            .zip(blocks.iter().zip(entities))
-            .map(|(n, (block, entity))| {
-                self.check(block, n, code, entity, &names, from, pcr_counter, da)
-            })
-            .collect()
+    ) -> Result<(Vec<Authorization>, Vec<u8>), u32> {
+        let blocks = blocks(from)?;
+        let (decrypt, encrypt) = self.consistent(&blocks, code)?;
+        if blocks.len() < entities.len() {
+            return Err(RC_AUTH_MISSING);
+        }
+        let mut all: Vec<u8> = entities.iter().flat_map(|e| e.name.clone()).collect();
+        all.extend_from_slice(names);
+        let cp_hash = hash(&[&code.to_be_bytes(), &all, from]);
+
+        // The nonces of the other sessions that decrypt or encrypt, in that order and each once.
+        let mut nonces = Vec::new();
+        if !entities.is_empty() {
+            let second = encrypt.filter(|n| Some(*n) != decrypt);
+            for n in [decrypt, second].into_iter().flatten().filter(|n| *n != 0) {
+                let block = blocks.get(n).ok_or(RC_FAILURE)?;
+                let (_, session) = self.loaded(block.handle).ok_or(RC_FAILURE)?;
+                nonces.extend_from_slice(&session.nonce_tpm);
+            }
+        }
+
+        let mut checked = Vec::with_capacity(blocks.len());
+        for (n, block) in (1..).zip(&blocks) {
+            let signed = Signed {
+                cp_hash,
+                nonces: if n == 1 { &nonces } else { &[] },
+            };
+            let index = checked.len();
+            let entity = entities.get(index);
+            checked.push(self.check(block, n, code, entity, &signed, pcr_counter, da)?);
+        }
+
+        // Decryption comes after every HMAC, which is over the parameter as it was sent (Part 1 21.1).
+        let mut parameters = from.to_vec();
+        if let Some(index) = decrypt {
+            let (Some(block), Some(Authorization::Hmac { slot, value, .. })) =
+                (blocks.get(index), checked.get(index))
+            else {
+                return Err(RC_FAILURE);
+            };
+            let session = self.slots.get(*slot).and_then(Option::as_ref);
+            let session = session.ok_or(RC_FAILURE)?;
+            let n = u32::try_from(index).map_err(|_| RC_FAILURE)? + 1;
+            let data = param::first(&mut parameters).ok_or(in_session(RC_SIZE, n))?;
+            session.symmetric.ok_or(RC_FAILURE)?.apply(
+                value,
+                block.nonce,
+                &session.nonce_tpm,
+                data,
+                false,
+            )?;
+        }
+        Ok((checked, parameters))
     }
 
-    /// Checks session `n`, which authorizes `entity`.
+    /// Everything about the session blocks that can be said before any authorization is looked at (Part 3 5.5). Returns
+    /// which block decrypts and which encrypts.
+    fn consistent(
+        &self,
+        blocks: &[Block<'_>],
+        code: u32,
+    ) -> Result<(Option<usize>, Option<usize>), u32> {
+        let (can_decrypt, can_encrypt) = param::sized(code);
+        let (mut decrypt, mut encrypt) = (None, None);
+        for (index, (n, block)) in (1..).zip(blocks).enumerate() {
+            // Bits 3 and 4 are reserved (Part 2 `TPMA_SESSION`).
+            if block.attributes & 0x18 != 0 {
+                return Err(in_session(RC_RESERVED_BITS, n));
+            }
+            if block.attributes & AUDIT != 0 {
+                return Err(in_session(RC_ATTRIBUTES, n));
+            }
+            if block.handle == RS_PW {
+                if !block.nonce.is_empty() {
+                    return Err(in_session(RC_NONCE, n));
+                }
+                if block.attributes & !CONTINUE != 0 {
+                    return Err(in_session(RC_ATTRIBUTES, n));
+                }
+                continue;
+            }
+            let kind = block.handle.to_be_bytes()[0];
+            if !HT_SESSIONS.contains(&kind) {
+                return Err(in_session(RC_HANDLE, n));
+            }
+            let (_, session) = self.loaded(block.handle).ok_or(RC_REFERENCE_S0 + n - 1)?;
+            // The handle's type has to be the session's.
+            if (kind == HT_POLICY_SESSION) != session.policy.is_some() {
+                return Err(in_session(RC_HANDLE, n));
+            }
+            // Only the password session may stand twice (Part 4 `RetrieveSessionData`).
+            if blocks.iter().take(index).any(|b| b.handle == block.handle) {
+                return Err(in_session(RC_HANDLE, n));
+            }
+            for (bit, allowed, place) in [
+                (DECRYPT, can_decrypt, &mut decrypt),
+                (ENCRYPT, can_encrypt, &mut encrypt),
+            ] {
+                if block.attributes & bit != 0 {
+                    if !allowed || place.replace(index).is_some() {
+                        return Err(in_session(RC_ATTRIBUTES, n));
+                    }
+                    if session.symmetric.is_none() {
+                        return Err(in_session(RC_SYMMETRIC, n));
+                    }
+                }
+            }
+        }
+        Ok((decrypt, encrypt))
+    }
+
+    /// Checks session `n`, which authorizes `entity` or, with none, only encrypts or decrypts.
     #[expect(clippy::too_many_arguments)]
     fn check(
         &self,
         block: &Block<'_>,
         n: u32,
         code: u32,
-        entity: &Entity,
-        names: &[u8],
-        parameters: &[u8],
+        entity: Option<&Entity>,
+        signed: &Signed<'_>,
         pcr_counter: u32,
         da: &mut Da,
     ) -> Result<Authorization, u32> {
-        // Bits 3 and 4 are reserved (Part 2 `TPMA_SESSION`).
-        if block.attributes & 0x18 != 0 {
-            return Err(in_session(RC_RESERVED_BITS, n));
-        }
-        // continueSession is the only attribute implemented; a password allows no other.
-        let allowed = block.attributes & !CONTINUE == 0;
+        // The one command here that takes the ADMIN role.
         let admin = code == CC_OBJECT_CHANGE_AUTH;
-        let without_policy = || auth_value(entity, admin, n);
+        let without_policy = |entity: &Entity| auth_value(entity, admin, n).map(|_| ());
 
         if block.handle == RS_PW {
-            if !block.nonce.is_empty() {
-                return Err(in_session(RC_NONCE, n));
-            }
-            if !allowed {
-                return Err(in_session(RC_ATTRIBUTES, n));
-            }
+            // A password is for authorization and nothing else.
+            let entity = entity.ok_or(in_session(RC_HANDLE, n))?;
             // Before the value or userWithAuth is looked at (Part 3 5.6).
             da.admit(entity.guard)?;
+            without_policy(entity)?;
             // Trailing zeros are not part of an authValue.
-            if without_policy()? != trimmed(block.hmac) {
+            if trimmed(&entity.auth) != trimmed(block.hmac) {
                 return Err(da.failed(entity.guard, n));
             }
             return Ok(Authorization::Password);
         }
 
-        let kind = block.handle.to_be_bytes()[0];
-        if !HT_SESSIONS.contains(&kind) {
-            return Err(in_session(RC_HANDLE, n));
-        }
         let (slot, session) = self.loaded(block.handle).ok_or(RC_REFERENCE_S0 + n - 1)?;
-        // The handle's type has to be the session's (Part 3 5.5).
-        if (kind == HT_POLICY_SESSION) != session.policy.is_some() {
-            return Err(in_session(RC_HANDLE, n));
-        }
-        // A trial session computes a digest and authorizes nothing (Part 3 11.1).
-        if session.policy.is_some_and(|p| p.trial) || !allowed {
+        // A trial session computes a digest and nothing else (Part 3 11.1).
+        if session.policy.is_some_and(|p| p.trial) {
             return Err(in_session(RC_ATTRIBUTES, n));
         }
         let nonce_tpm = session.nonce_tpm.as_slice();
         if block.nonce.len() > nonce_tpm.len() {
             return Err(in_session(RC_NONCE, n));
         }
-        // A policy session that asked for no authValue neither meets the lockout nor counts (Part 4 `CheckAuthSession`).
-        let uses_auth = session
-            .policy
-            .is_none_or(|p| p.auth_value != AuthValue::Unused);
-        if uses_auth {
-            da.admit(entity.guard)?;
+        // Before anything that would tell whether the bind authValue was guessed (Part 4 `ParseSessionBuffer`).
+        if !matches!(session.bind_guard, Guard::Exempt) {
+            da.admit(session.bind_guard)?;
         }
-        let guard = if uses_auth {
-            entity.guard
-        } else {
-            Guard::Exempt
-        };
+        let asks_password = session
+            .policy
+            .is_some_and(|p| p.auth_value == AuthValue::Password);
+
+        let mut key = session.key.clone();
+        let mut value = session.key.clone();
+        let mut include_auth = false;
         // The password of a policy that asked for one, which stands where the HMAC would.
         let mut password = None;
-        let key = match session.policy {
-            None => without_policy()?,
-            Some(policy) => {
-                let wanted = entity.policy.as_deref().ok_or(RC_AUTH_UNAVAILABLE)?;
-                // TPM2_PolicySecret is for who knows the authValue (Part 3 23.4).
-                if code == CC_POLICY_SECRET && policy.auth_value == AuthValue::Unused {
-                    return Err(in_session(RC_MODE, n));
-                }
-                // Before the digest, as Part 3 5.6 lists them.
-                if policy.command_code.is_some_and(|bound| bound != code) {
-                    return Err(in_session(RC_POLICY_CC, n));
-                }
-                // An empty authPolicy is no digest's equal.
-                // The ADMIN role also asks for TPM2_PolicyCommandCode (Part 4 `CheckPolicyAuthSession`).
-                if wanted != policy.digest || admin && policy.command_code.is_none() {
-                    return Err(in_session(RC_POLICY_FAIL, n));
-                }
-                // After the digest, as Part 3 5.6 lists them.
-                if policy.pcr_counter.is_some_and(|was| was != pcr_counter) {
-                    return Err(RC_PCR_CHANGED);
-                }
-                let other = |bound| bound != hash(&[&code.to_be_bytes(), names, parameters]);
-                if policy.cp_hash.is_some_and(other) {
-                    return Err(in_session(RC_POLICY_FAIL, n));
-                }
-                match policy.auth_value {
-                    AuthValue::Unused => &[],
-                    AuthValue::Hmac => entity.auth.as_slice(),
-                    AuthValue::Password => {
-                        password = Some(entity.auth.as_slice());
-                        &[]
+        if let Some(entity) = entity {
+            // An authorization session encrypts with the authValue, bound or not (Part 1 21.1).
+            let auth = trimmed(&entity.auth);
+            value.extend_from_slice(auth);
+            include_auth = match session.policy {
+                None => !session
+                    .bound
+                    .as_ref()
+                    .is_some_and(|b| b.name == entity.name && b.auth == auth),
+                // A policy session that asked for no authValue neither meets the lockout nor counts
+                // (Part 4 `CheckAuthSession`).
+                Some(policy) => policy.auth_value != AuthValue::Unused,
+            };
+            if include_auth {
+                da.admit(entity.guard)?;
+            }
+            match session.policy {
+                None => without_policy(entity)?,
+                Some(policy) => {
+                    let wanted = entity.policy.as_deref().ok_or(RC_AUTH_UNAVAILABLE)?;
+                    // TPM2_PolicySecret is for who knows the authValue (Part 3 23.4).
+                    if code == CC_POLICY_SECRET && policy.auth_value == AuthValue::Unused {
+                        return Err(in_session(RC_MODE, n));
+                    }
+                    // Before the digest, as Part 3 5.6 lists them.
+                    if policy.command_code.is_some_and(|bound| bound != code) {
+                        return Err(in_session(RC_POLICY_CC, n));
+                    }
+                    // An empty authPolicy is no digest's equal.
+                    // The ADMIN role also asks for TPM2_PolicyCommandCode (Part 4 `CheckPolicyAuthSession`).
+                    if wanted != policy.digest || admin && policy.command_code.is_none() {
+                        return Err(in_session(RC_POLICY_FAIL, n));
+                    }
+                    // After the digest, as Part 3 5.6 lists them.
+                    if policy.pcr_counter.is_some_and(|was| was != pcr_counter) {
+                        return Err(RC_PCR_CHANGED);
+                    }
+                    if policy.cp_hash.is_some_and(|bound| bound != signed.cp_hash) {
+                        return Err(in_session(RC_POLICY_FAIL, n));
                     }
                 }
             }
+            if asks_password {
+                password = Some(auth);
+            } else if include_auth {
+                key.extend_from_slice(auth);
+            }
+        } else if block.attributes & (DECRYPT | ENCRYPT) == 0 {
+            return Err(in_session(RC_ATTRIBUTES, n));
+        }
+
+        let entity_guard = entity.map_or(Guard::Exempt, |e| e.guard);
+        let guard = counted(session.bind_guard, entity_guard, include_auth);
+        let with_hmac = if let Some(wanted) = password {
+            if wanted != trimmed(block.hmac) {
+                return Err(da.failed(guard, n));
+            }
+            false
+        } else {
+            let found = verified(block, &key, nonce_tpm, signed)?;
+            // A policy that asks for a password gets no HMAC back (Part 4 `BuildSingleResponseAuth`).
+            found.ok_or_else(|| da.failed(guard, n))? && !asks_password
         };
-        if password.is_some_and(|wanted| wanted != trimmed(block.hmac)) {
-            return Err(da.failed(guard, n));
-        }
-        // An empty HMAC stands for the right one only when the key would be empty.
-        let with_hmac = password.is_none() && (!block.hmac.is_empty() || !key.is_empty());
-        if with_hmac {
-            // cpHash, then nonceNewer, nonceOlder and the attributes.
-            let cp = hash(&[&code.to_be_bytes(), names, parameters]);
-            mac(key, &[&cp, block.nonce, nonce_tpm, &[block.attributes]])?
-                .verify_slice(block.hmac)
-                .map_err(|_| da.failed(guard, n))?;
-        }
         Ok(Authorization::Hmac {
             slot,
             nonce_caller: block.nonce.to_vec(),
             next_nonce: nonce(nonce_tpm.len())?,
             attributes: block.attributes,
             with_hmac,
-            key: key.to_vec(),
+            key,
+            value,
+            session_key: session.key.len(),
+            include_auth,
         })
     }
 
+    /// The session blocks of a successful response, and the sessions' new state. The first response parameter is
+    /// encrypted if a session says so, before any `rpHash` (Part 1 21.1); on an error the response is not sent.
+    pub(crate) fn respond(
+        &mut self,
+        authorizations: Vec<Authorization>,
+        code: u32,
+        parameters: &mut [u8],
+    ) -> Result<Vec<u8>, u32> {
+        if let Some(Authorization::Hmac {
+            slot,
+            nonce_caller,
+            next_nonce,
+            value,
+            ..
+        }) = authorizations
+            .iter()
+            .find(|a| a.attributes() & ENCRYPT != 0)
+        {
+            let session = self.slots.get(*slot).and_then(Option::as_ref);
+            let symmetric = session.and_then(|s| s.symmetric).ok_or(RC_FAILURE)?;
+            let data = param::first(parameters).ok_or(RC_FAILURE)?;
+            symmetric.apply(value, next_nonce, nonce_caller, data, true)?;
+        }
+        let mut out = Vec::new();
+        for authorization in authorizations {
+            out.extend(self.acknowledge(authorization, code, parameters)?);
+        }
+        Ok(out)
+    }
+
     /// The session block of a successful response, and the session's new state.
-    pub(crate) fn acknowledge(
+    fn acknowledge(
         &mut self,
         authorization: Authorization,
         code: u32,
@@ -387,6 +624,7 @@ impl Sessions {
             attributes,
             with_hmac,
             key,
+            ..
         } = authorization
         else {
             // No nonce, continueSession, no HMAC.
@@ -666,15 +904,21 @@ impl Sessions {
         Ok(out)
     }
 
-    /// `TPM2_StartAuthSession` for an unbound, unsalted HMAC, policy or trial session with SHA-256 and no parameter
-    /// encryption. Returns the response's handle and `nonceTPM`.
-    pub(crate) fn start(&mut self, mut command: &[u8]) -> Result<Vec<u8>, u32> {
-        // tpmKey and bind. Salted and bound sessions are not implemented, so only the null handle is taken.
-        for n in 1..=2 {
-            let handle = take(&mut command).map(u32::from_be_bytes);
-            if handle.ok_or(in_handle(RC_INSUFFICIENT, n))? != RH_NULL {
-                return Err(in_handle(RC_VALUE, n));
-            }
+    /// `TPM2_StartAuthSession` for an unsalted HMAC, policy or trial session with SHA-256. `bind` is the entity that the
+    /// second handle names, if it names one. Returns the response's handle and `nonceTPM`.
+    pub(crate) fn start(
+        &mut self,
+        mut command: &[u8],
+        bind: Option<&Entity>,
+    ) -> Result<Vec<u8>, u32> {
+        // tpmKey: salted sessions are not implemented, so only the null handle is taken.
+        let tpm_key = take(&mut command).map(u32::from_be_bytes);
+        if tpm_key.ok_or(in_handle(RC_INSUFFICIENT, 1))? != RH_NULL {
+            return Err(in_handle(RC_VALUE, 1));
+        }
+        let bind_handle = take(&mut command).map(u32::from_be_bytes);
+        if bind_handle.ok_or(in_handle(RC_INSUFFICIENT, 2))? != RH_NULL && bind.is_none() {
+            return Err(in_handle(RC_VALUE, 2));
         }
         let size = take(&mut command).map(u16::from_be_bytes);
         let size = usize::from(size.ok_or(in_parameter(RC_INSUFFICIENT, 1))?);
@@ -698,11 +942,7 @@ impl Sessions {
             }
             _ => return Err(in_parameter(RC_VALUE, 3)),
         };
-        if u16::from_be_bytes(take(&mut command).ok_or(in_parameter(RC_INSUFFICIENT, 4))?)
-            != ALG_NULL
-        {
-            return Err(in_parameter(RC_SYMMETRIC, 4));
-        }
+        let symmetric = Symmetric::parse(&mut command, 4)?;
         if u16::from_be_bytes(take(&mut command).ok_or(in_parameter(RC_INSUFFICIENT, 5))?)
             != ALG_SHA256
         {
@@ -711,6 +951,11 @@ impl Sessions {
         end(command)?;
 
         let nonce = nonce(caller.len())?;
+        // Made also for an empty authValue (Part 1 19.6.10).
+        let key = match bind {
+            Some(entity) => kdfa::<DIGEST>(trimmed(&entity.auth), "ATH", &nonce, caller)?.to_vec(),
+            None => Vec::new(),
+        };
         let (handle, session) = (first..)
             .zip(self.slots.iter_mut())
             .find(|(_, session)| session.is_none())
@@ -722,9 +967,18 @@ impl Sessions {
                 .to_be_bytes(),
         );
         out.extend_from_slice(&nonce);
+        // A policy session is not bound (Part 4 `SessionCreate`), but is under the bind entity's protection.
+        let bound = bind.filter(|_| policy.is_none()).map(|entity| Bound {
+            name: entity.name.clone(),
+            auth: trimmed(&entity.auth).to_vec(),
+        });
         *session = Some(Session {
             nonce_tpm: nonce,
             policy,
+            key,
+            bound,
+            bind_guard: bind.map_or(Guard::Exempt, |entity| entity.guard),
+            symmetric,
         });
         Ok(out)
     }

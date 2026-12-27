@@ -411,7 +411,7 @@ fn only_a_loaded_signing_key_verifies() {
     }
     let got = run(&mut device, VERIFY_SIGNATURE, &[], &[], &[]);
     assert_eq!(got, Err(0x19A));
-    // No session is taken.
+    // A session may decrypt the digest, which a password does not.
     let got = run(
         &mut device,
         VERIFY_SIGNATURE,
@@ -419,7 +419,7 @@ fn only_a_loaded_signing_key_verifies() {
         &[password()],
         &parameters,
     );
-    assert_eq!(got, Err(0x145));
+    assert_eq!(got, Err(0x98B));
 }
 
 #[test]

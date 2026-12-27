@@ -40,26 +40,42 @@ pub(crate) fn hmac(key: &[u8], parts: &[&[u8]]) -> Result<[u8; DIGEST], u32> {
     Ok(mac(key, parts)?.finalize().into_bytes().into())
 }
 
-/// `KDFa` with SHA-256 for one block or less: `N` is at most the digest size. `label` is given without its zero.
+/// `KDFa` with SHA-256 for `N` octets. `label` is given without its zero.
 pub(crate) fn kdfa<const N: usize>(
     key: &[u8],
     label: &str,
     u: &[u8],
     v: &[u8],
 ) -> Result<[u8; N], u32> {
-    let bits = u32::try_from(N * 8).map_err(|_| RC_FAILURE)?;
-    let block = hmac(
-        key,
-        &[
-            &1u32.to_be_bytes(),
-            label.as_bytes(),
-            &[0],
-            u,
-            v,
-            &bits.to_be_bytes(),
-        ],
-    )?;
-    block.first_chunk().copied().ok_or(RC_FAILURE)
+    let mut out = [0; N];
+    kdfa_fill(key, label, u, v, &mut out)?;
+    Ok(out)
+}
+
+/// `KDFa` for as many octets as `out` holds. Every block names the whole number of bits.
+pub(crate) fn kdfa_fill(
+    key: &[u8],
+    label: &str,
+    u: &[u8],
+    v: &[u8],
+    out: &mut [u8],
+) -> Result<(), u32> {
+    let bits = u32::try_from(out.len() * 8).map_err(|_| RC_FAILURE)?;
+    for (counter, chunk) in (1u32..).zip(out.chunks_mut(DIGEST)) {
+        let block = hmac(
+            key,
+            &[
+                &counter.to_be_bytes(),
+                label.as_bytes(),
+                &[0],
+                u,
+                v,
+                &bits.to_be_bytes(),
+            ],
+        )?;
+        chunk.copy_from_slice(block.get(..chunk.len()).ok_or(RC_FAILURE)?);
+    }
+    Ok(())
 }
 
 /// CFB with a 128-bit segment, in place.
