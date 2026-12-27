@@ -4,8 +4,8 @@
 //! Basis: Library Rev 01.59 Part 1 13.3, 13.4, 13.7 and 13.8; Part 3 24.6 to 24.8 with their detailed actions; Part 2
 //! `TPMI_RH_HIERARCHY_AUTH`, `TPMI_RH_CLEAR` and `TPMI_YES_NO`; Part 4 code `HierarchyStartup`.
 //!
-//! Only the owner, platform and lockout values are here: no command of this device is authorized by the endorsement
-//! hierarchy, so its `authValue` cannot be set. There is no hierarchy policy and no hierarchy can be disabled.
+//! Only the owner, platform and lockout values are kept. The endorsement hierarchy's is empty, which only
+//! `TPM2_PolicySecret` asks for, and cannot be set. There is no hierarchy policy and no hierarchy can be disabled.
 
 use crate::codes::{
     RC_AUTH_FAIL, RC_INSUFFICIENT, RC_SIZE, RC_VALUE, RH_LOCKOUT, RH_OWNER, RH_PLATFORM, in_handle,
@@ -36,7 +36,7 @@ impl std::fmt::Debug for Hierarchies {
 }
 
 impl Hierarchies {
-    /// The `authValue` of a permanent handle that has one here; empty for any other.
+    /// The `authValue` of a permanent handle; empty for one that has none set, as the endorsement hierarchy's always is.
     pub(crate) fn auth(&self, handle: u32) -> &[u8] {
         match handle {
             RH_OWNER => &self.owner,

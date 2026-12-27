@@ -602,15 +602,19 @@ impl Keys {
         Ok(proof)
     }
 
-    /// Whether this device made `proof` for `digest` under `hierarchy`. A proof not yet made has made no ticket.
-    fn made_ticket(&self, hierarchy: u32, digest: &[u8], proof: &[u8]) -> Result<bool, u32> {
-        let secret = match hierarchy {
+    /// The proof of a hierarchy, if one has been made.
+    fn made(&self, hierarchy: u32) -> Option<[u8; DIGEST]> {
+        match hierarchy {
             RH_OWNER => self.owner.map(|owner| owner.proof),
             RH_PLATFORM => self.platform_proof,
             RH_ENDORSEMENT => self.endorsement_proof,
             _ => None,
-        };
-        let Some(secret) = secret else {
+        }
+    }
+
+    /// Whether this device made `proof` for `digest` under `hierarchy`. A proof not yet made has made no ticket.
+    fn made_ticket(&self, hierarchy: u32, digest: &[u8], proof: &[u8]) -> Result<bool, u32> {
+        let Some(secret) = self.made(hierarchy) else {
             return Ok(false);
         };
         // The only scheme here is ECDSA with SHA-256, so that is the algorithm the digest has to have been made with.

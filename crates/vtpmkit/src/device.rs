@@ -16,17 +16,18 @@
 //! - Part 3 28.5 (`TPM2_EvictControl`, in `keys.rs`): "persistent" is for the life of the process; nothing is written to
 //!   disk. The platform's physical presence is not asked.
 //! - Part 3 12.3 and 20.1 (`TPM2_LoadExternal` of a public key, `TPM2_VerifySignature`, in `keys/external.rs`).
+//! - Part 3 23.2, 23.4 and 23.16 (`TPM2_PolicySecret`, `TPM2_PolicyAuthorize`, in `session.rs`).
 //! - Part 2 Tables 23, 101, 113 and 119 for layouts; values are in `codes.rs`.
 //!
 //! Gaps against those clauses, all deliberate for now:
 //!
 //! - A session only authorizes (`TPM2_PCR_Extend`, `PCR_Event`, `PCR_Reset`, the key commands of `keys.rs`, the NV commands of
-//!   `nv.rs`, those of `hierarchy.rs` and `da.rs`, `TPM2_EvictControl` and the sequence commands): elsewhere a sessions tag is
+//!   `nv.rs`, those of `hierarchy.rs` and `da.rs`, `TPM2_EvictControl`, `TPM2_PolicySecret` and the sequence commands): elsewhere a sessions tag is
 //!   refused with `TPM_RC_AUTH_CONTEXT`,
 //!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
 //!   SHA-256 only, as are policy and trial sessions; there is no parameter encryption (see `session.rs`).
-//! - The only policy assertions are `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode` and
-//!   `PolicyOR`, and only a signing key can
+//! - The only policy assertions are `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`,
+//!   `PolicyOR`, `PolicySecret` and `PolicyAuthorize`, and only a signing key can
 //!   have an `authPolicy`: storage parents, NV indexes, PCRs and the hierarchies take no policy. No policy command
 //!   takes an audit or decrypt session.
 //! - No endorsementAuth, hierarchy policy (so no lockoutPolicy) or `TPM2_HierarchyControl`.
@@ -47,11 +48,12 @@ use crate::codes::{
     CC_HIERARCHY_CHANGE_AUTH, CC_LOAD, CC_LOAD_EXTERNAL, CC_NV_DEFINE_SPACE, CC_NV_EXTEND,
     CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE,
     CC_NV_WRITE, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE,
-    CC_POLICY_COMMAND_CODE, CC_POLICY_GET_DIGEST, CC_POLICY_OR, CC_POLICY_PASSWORD, CC_POLICY_PCR,
-    CC_POLICY_RESTART, CC_READ_PUBLIC, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN,
-    CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, CC_VERIFY_SIGNATURE, HT_SESSIONS, HT_TRANSIENT,
-    RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_AUTH_UNAVAILABLE, RC_BAD_TAG, RC_COMMAND_CODE,
-    RC_COMMAND_SIZE, RC_DISABLED, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_LOCKOUT,
+    CC_POLICY_AUTHORIZE, CC_POLICY_COMMAND_CODE, CC_POLICY_GET_DIGEST, CC_POLICY_OR,
+    CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART, CC_POLICY_SECRET, CC_READ_PUBLIC,
+    CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION,
+    CC_STARTUP, CC_VERIFY_SIGNATURE, HT_NV_INDEX, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT,
+    RC_AUTH_MISSING, RC_AUTH_UNAVAILABLE, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE,
+    RC_DISABLED, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_ENDORSEMENT, RH_LOCKOUT,
     RH_NULL, RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR,
     SU_STATE, in_handle, in_parameter,
 };
@@ -190,6 +192,7 @@ impl Device {
             CC_GET_RANDOM => get_random(rest),
             CC_HASH => hash::command(&mut self.keys, rest),
             CC_HASH_SEQUENCE_START => sequence::start(&mut self.keys, rest),
+            CC_POLICY_AUTHORIZE => self.sessions.policy_authorize(rest, &self.keys),
             CC_POLICY_AUTH_VALUE => self.sessions.policy_auth_value(rest),
             CC_POLICY_COMMAND_CODE => self.sessions.policy_command_code(rest),
             CC_POLICY_GET_DIGEST => self.sessions.policy_get_digest(rest),
@@ -230,6 +233,9 @@ impl Device {
         // A public key on its own has no authorization of any kind (Part 4 `IsAuthValueAvailable`).
         if self.keys.is_public_only(handle) || sequence.is_some() && self.keys.is_public_only(index)
         {
+            return Err(RC_AUTH_UNAVAILABLE);
+        }
+        if code == CC_POLICY_SECRET && self.nv.auth_read_refused(handle) {
             return Err(RC_AUTH_UNAVAILABLE);
         }
         let counter = self.pcrs.update_counter();
@@ -292,24 +298,22 @@ impl Device {
                         .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
                     sequence = Some(self.keys.object_entity(index, 2)?);
                 }
-                Entity {
-                    name: handle.to_be_bytes().to_vec(),
-                    auth: Vec::new(),
-                    policy: None,
-                    user_with_auth: true,
-                    guard: Guard::Exempt,
-                }
+                pcr_entity(handle)
             }
             // TPM2_PCR_Reset takes no null handle.
-            (CC_PCR_RESET, _) if handle < pcr::COUNT => Entity {
-                name: handle.to_be_bytes().to_vec(),
-                auth: Vec::new(),
-                policy: None,
-                user_with_auth: true,
-                guard: Guard::Exempt,
-            },
+            (CC_PCR_RESET, _) if handle < pcr::COUNT => pcr_entity(handle),
             (CC_PCR_EXTEND | CC_PCR_EVENT | CC_PCR_RESET | CC_EVENT_SEQUENCE_COMPLETE, _) => {
                 return Err(in_handle(RC_VALUE, 1));
+            }
+            (CC_POLICY_SECRET, _) => {
+                let mut entity = self.secret_entity(handle)?;
+                index = take(rest)
+                    .map(u32::from_be_bytes)
+                    .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
+                self.sessions.policy_at(index, 2)?;
+                // A session's Name is its handle, and it is in cpHash.
+                entity.name.extend_from_slice(&index.to_be_bytes());
+                entity
             }
             (CC_CREATE_PRIMARY, _) => self.hierarchies.entity(handle, &[RH_OWNER])?,
             (CC_EVICT_CONTROL, _) => {
@@ -340,7 +344,30 @@ impl Device {
         })
     }
 
+    /// The `authHandle` of `TPM2_PolicySecret`: any entity with an `authValue` (`TPMI_DH_ENTITY`, no null handle).
+    fn secret_entity(&self, handle: u32) -> Result<Entity, u32> {
+        match handle.to_be_bytes()[0] {
+            HT_NV_INDEX => self.nv.authorizing(handle),
+            _ if handle < pcr::COUNT => Ok(pcr_entity(handle)),
+            _ if matches!(handle, RH_OWNER | RH_ENDORSEMENT | RH_PLATFORM | RH_LOCKOUT) => {
+                self.hierarchies.entity(handle, &[handle])
+            }
+            // Also what refuses every other handle.
+            _ => self.keys.entity(handle),
+        }
+    }
+
+    /// `TPM2_PolicySecret` on the Name of `handle`, extending the policy session `session`.
+    fn policy_secret(&mut self, handle: u32, session: u32, rest: &[u8]) -> Result<Output, u32> {
+        let name = self.secret_entity(handle)?.name;
+        Ok(Output {
+            handle: None,
+            parameters: self.sessions.policy_secret(session, &name, rest)?,
+        })
+    }
+
     /// What an authorized command does, once its session has been accepted.
+    #[expect(clippy::too_many_lines, reason = "one arm for each command")]
     fn run_authorized(
         &mut self,
         code: u32,
@@ -349,6 +376,7 @@ impl Device {
         rest: &[u8],
     ) -> Result<Output, u32> {
         Ok(match code {
+            CC_POLICY_SECRET => self.policy_secret(handle, index, rest)?,
             CC_CREATE_PRIMARY => self.keys.create_primary(rest)?,
             CC_CREATE => self.keys.create(handle, rest)?,
             CC_LOAD => self.keys.load(handle, rest)?,
@@ -524,6 +552,17 @@ impl Device {
         };
         self.da.shut_down();
         Ok(Vec::new())
+    }
+}
+
+/// A PCR, or the null handle: the Name is the handle and the `authValue` empty (PTP 1.05 4.6).
+fn pcr_entity(handle: u32) -> Entity {
+    Entity {
+        name: handle.to_be_bytes().to_vec(),
+        auth: Vec::new(),
+        policy: None,
+        user_with_auth: true,
+        guard: Guard::Exempt,
     }
 }
 

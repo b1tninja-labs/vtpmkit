@@ -1072,8 +1072,8 @@ fn a_bound_command_code_goes_into_the_digest_and_is_not_changed() {
 fn a_command_code_that_is_not_implemented_or_not_whole_is_refused() {
     let mut device = started();
     let session = start(&mut device, SessionType::POLICY);
-    // TPM2_PolicySecret, which the device does not have, and no command at all.
-    for code in [0x0000_0151, 0] {
+    // TPM2_PolicySigned, which the device does not have, and no command at all.
+    for code in [0x0000_0160, 0] {
         let refused = command_code(&mut device, session.handle, code);
         assert_eq!(refused, Err(POLICY_CC_P1), "{code:x}");
     }
