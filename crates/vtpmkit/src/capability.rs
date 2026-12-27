@@ -13,6 +13,8 @@ use crate::codes::{
     RC_VALUE, RH_ENDORSEMENT, RH_LOCKOUT, RH_NULL, RH_OWNER, RH_PLATFORM, RS_PW, in_parameter,
 };
 use crate::commands::COMMANDS;
+use crate::da::Da;
+use crate::hierarchy::Hierarchies;
 use crate::keys::Keys;
 use crate::nv::Nv;
 use crate::pcr;
@@ -59,11 +61,34 @@ const PROPERTIES: [(u32, u32); 10] = [
     (0x109, u32::from_be_bytes(*b"ual\0")), // VENDOR_STRING_4
 ];
 
-/// What the handle listings are read from.
+/// `TPMA_PERMANENT.inLockout`.
+const IN_LOCKOUT: u32 = 1 << 9;
+
+/// What the handle listings and the variable properties are read from.
 pub(crate) struct Loaded<'a> {
     pub(crate) keys: &'a Keys,
     pub(crate) sessions: &'a Sessions,
     pub(crate) nv: &'a Nv,
+    pub(crate) hierarchies: &'a Hierarchies,
+    pub(crate) da: &'a Da,
+}
+
+/// The properties of the variable group, in tag order (`PT_VAR + n`): `PERMANENT`, then those of dictionary attack
+/// protection. There is no endorsement seed, so `tpmGeneratedEPS` stays clear.
+fn variable(loaded: &Loaded<'_>) -> [(u32, u32); 5] {
+    let lockout = if loaded.da.in_lockout() {
+        IN_LOCKOUT
+    } else {
+        0
+    };
+    let [failed, max, interval, recovery] = loaded.da.properties();
+    [
+        (0x200, loaded.hierarchies.attributes() | lockout),
+        (0x20E, failed),
+        (0x20F, max),
+        (0x210, interval),
+        (0x211, recovery),
+    ]
 }
 
 /// The first `count` of `found`, and whether there are more.
@@ -162,11 +187,12 @@ pub(crate) fn command(mut parameters: &[u8], loaded: &Loaded<'_>) -> Result<Vec<
             let first = first.max(PROPERTIES[0].0);
             // Only the group of `first` is returned: groups are 256 tags wide.
             let found = PROPERTIES
-                .iter()
+                .into_iter()
+                .chain(variable(loaded))
                 .filter(|(tag, _)| *tag >= first && *tag >> 8 == first >> 8);
             answer(capability, page(found, count), |out, (tag, value)| {
-                word(out, *tag);
-                word(out, *value);
+                word(out, tag);
+                word(out, value);
             })
         }
         _ => return Err(in_parameter(RC_VALUE, 1)),

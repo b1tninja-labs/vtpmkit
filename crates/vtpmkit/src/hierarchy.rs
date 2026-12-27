@@ -12,6 +12,7 @@ use crate::codes::{
     in_parameter,
 };
 use crate::crypto::DIGEST;
+use crate::da::Guard;
 use crate::keys::{Entity, trimmed};
 use crate::wire::{buffer, end, take};
 
@@ -55,7 +56,20 @@ impl Hierarchies {
             auth: self.auth(handle).to_vec(),
             policy: None,
             user_with_auth: true,
+            // Of the permanent entities only lockout is protected (Part 1 19.8.1).
+            guard: if handle == RH_LOCKOUT {
+                Guard::Lockout
+            } else {
+                Guard::Exempt
+            },
         })
+    }
+
+    /// The bits of `TPMA_PERMANENT` that are kept here: `ownerAuthSet`, `lockoutAuthSet` and `disableClear`.
+    pub(crate) fn attributes(&self) -> u32 {
+        u32::from(!self.owner.is_empty())
+            | u32::from(!self.lockout.is_empty()) << 2
+            | u32::from(self.disable_clear) << 8
     }
 
     /// `TPM2_HierarchyChangeAuth` on a handle that [`Self::entity`] has taken.

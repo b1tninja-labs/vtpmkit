@@ -10,6 +10,8 @@ pub(crate) const CC_CLEAR: u32 = 0x0000_0126;
 pub(crate) const CC_CLEAR_CONTROL: u32 = 0x0000_0127;
 pub(crate) const CC_HIERARCHY_CHANGE_AUTH: u32 = 0x0000_0129;
 pub(crate) const CC_NV_DEFINE_SPACE: u32 = 0x0000_012A;
+pub(crate) const CC_DICTIONARY_ATTACK_LOCK_RESET: u32 = 0x0000_0139;
+pub(crate) const CC_DICTIONARY_ATTACK_PARAMETERS: u32 = 0x0000_013A;
 pub(crate) const CC_NV_WRITE: u32 = 0x0000_0137;
 pub(crate) const CC_NV_INCREMENT: u32 = 0x0000_0134;
 pub(crate) const CC_NV_SET_BITS: u32 = 0x0000_0135;
@@ -70,6 +72,7 @@ pub(crate) const RC_NV_SPACE: u32 = 0x14B;
 pub(crate) const RC_NV_DEFINED: u32 = 0x14C;
 pub(crate) const RC_LOCALITY: u32 = 0x907;
 pub(crate) const RC_REFERENCE_S0: u32 = 0x918;
+pub(crate) const RC_LOCKOUT: u32 = 0x921;
 // Format one: `RC_FMT1 + n`, which takes the modifiers below.
 pub(crate) const RC_ATTRIBUTES: u32 = 0x082;
 pub(crate) const RC_POLICY_FAIL: u32 = 0x09D;

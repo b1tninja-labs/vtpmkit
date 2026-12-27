@@ -180,7 +180,7 @@ fn a_query_returns_one_group_and_says_when_there_is_more() {
     assert!(properties(&mut wire, 0x108, 1).0);
     assert_eq!(properties(&mut wire, 0x108, 0), (true, Vec::new()));
     // Past the last, and in groups that hold nothing: no run into another group.
-    for first in [0x10A, 0x200] {
+    for first in [0x10A, 0x212, 0x300] {
         assert_eq!(
             properties(&mut wire, first, 100),
             (false, Vec::new()),

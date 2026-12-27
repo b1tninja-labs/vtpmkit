@@ -6,8 +6,8 @@
 //!
 //! Nothing is written anywhere: what an index holds is lost with the device (decision D5). Only ordinary, counter, bit
 //! field and extend indexes, none of them orderly or cleared at startup, under
-//! owner authorization or the index's own `authValue`. There is no dictionary attack protection, so an index whose
-//! `authValue` can be used has to be `noDA`. Octets never written read as zero, which is this device's choice.
+//! owner authorization or the index's own `authValue`, which dictionary attack protection covers unless the index is
+//! `noDA` (`da.rs`). Octets never written read as zero, which is this device's choice.
 
 use crate::codes::{
     ALG_SHA256, HT_NV_INDEX, RC_ATTRIBUTES, RC_AUTH_UNAVAILABLE, RC_HANDLE, RC_HASH,
@@ -15,6 +15,7 @@ use crate::codes::{
     RC_NV_UNINITIALIZED, RC_SIZE, RC_VALUE, RH_OWNER, RH_PLATFORM, in_handle, in_parameter,
 };
 use crate::crypto::{DIGEST, hash};
+use crate::da::Guard;
 use crate::hierarchy::Hierarchies;
 use crate::keys::{Entity, trimmed};
 use crate::wire::{buffer, end, push_buffer, take};
@@ -158,6 +159,7 @@ impl Nv {
             ),
         };
         let platform_removes = auth_handle == RH_PLATFORM && matches!(access, Access::Undefine);
+        let mut guard = Guard::Exempt;
         let (name, auth) = if (auth_handle == RH_OWNER && by_owner) || platform_removes {
             (
                 auth_handle.to_be_bytes().to_vec(),
@@ -172,6 +174,9 @@ impl Nv {
             if matches!(access, Access::Read) && index.attributes & WRITTEN == 0 {
                 return Err(RC_NV_UNINITIALIZED);
             }
+            if index.attributes & NO_DA == 0 {
+                guard = Guard::Counted;
+            }
             (index.name(), index.auth.clone())
         } else {
             return Err(RC_NV_AUTHORIZATION);
@@ -182,6 +187,7 @@ impl Nv {
             // No index has a policy; its authorization attributes are judged above.
             policy: None,
             user_with_auth: true,
+            guard,
         })
     }
 
@@ -211,8 +217,7 @@ impl Nv {
         let unusable = attributes & !(DEFINABLE | TYPE) != 0
             || !matches!(kind, ORDINARY | COUNTER | BITS | EXTEND)
             || attributes & (OWNERWRITE | AUTHWRITE) == 0
-            || attributes & (OWNERREAD | AUTHREAD) == 0
-            || (attributes & (AUTHWRITE | AUTHREAD) != 0 && attributes & NO_DA == 0);
+            || attributes & (OWNERREAD | AUTHREAD) == 0;
         if unusable {
             return Err(in_parameter(RC_ATTRIBUTES, 2));
         }

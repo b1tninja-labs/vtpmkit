@@ -16,6 +16,8 @@
 //! command. `TPM2_PolicyOR` replaces the digest alone, if the digest is on its list; a trial session is not asked.
 //! A trial session authorizes nothing. No assertion sets a time, `cpHash` or locality, so none of them is checked.
 //!
+//! A wrong `authValue`, as a password or in an HMAC, is counted by `da.rs` for what it protects.
+//!
 //! The counter is that of `pcr.rs`: a change to PCR 16 or 21 to 23 does not advance it, so a session outlives one even
 //! when its policy covers that PCR (Part 1 17.9, PTP 1.05 Table 6).
 
@@ -24,13 +26,14 @@ use hmac::Mac;
 use crate::codes::{
     ALG_NULL, ALG_SHA256, CC_POLICY_AUTH_VALUE, CC_POLICY_COMMAND_CODE, CC_POLICY_OR,
     CC_POLICY_PCR, HMAC_SESSION_FIRST, HT_POLICY_SESSION, HT_SESSIONS, POLICY_SESSION_FIRST,
-    RC_ATTRIBUTES, RC_AUTH_MISSING, RC_AUTH_UNAVAILABLE, RC_AUTHSIZE, RC_BAD_AUTH, RC_FAILURE,
-    RC_HANDLE, RC_HASH, RC_INSUFFICIENT, RC_NONCE, RC_PCR_CHANGED, RC_POLICY_CC, RC_POLICY_FAIL,
+    RC_ATTRIBUTES, RC_AUTH_MISSING, RC_AUTH_UNAVAILABLE, RC_AUTHSIZE, RC_FAILURE, RC_HANDLE,
+    RC_HASH, RC_INSUFFICIENT, RC_NONCE, RC_PCR_CHANGED, RC_POLICY_CC, RC_POLICY_FAIL,
     RC_REFERENCE_H0, RC_REFERENCE_S0, RC_RESERVED_BITS, RC_SESSION_HANDLES, RC_SIZE, RC_SYMMETRIC,
     RC_VALUE, RH_NULL, RS_PW, SE_HMAC, SE_POLICY, SE_TRIAL, in_handle, in_parameter, in_session,
 };
 use crate::commands;
 use crate::crypto::{DIGEST, hash, hmac, mac, random};
+use crate::da::{Da, Guard};
 use crate::keys::{Entity, trimmed};
 use crate::pcr::Pcrs;
 use crate::wire::{end, push_buffer, take, take_slice};
@@ -189,13 +192,14 @@ impl Sessions {
         code: u32,
         entities: &[Entity],
         pcr_counter: u32,
+        da: &mut Da,
     ) -> Result<Vec<Authorization>, u32> {
         let blocks = blocks(from, entities.len())?;
         let names: Vec<u8> = entities.iter().flat_map(|e| e.name.clone()).collect();
         (1..)
             .zip(blocks.iter().zip(entities))
             .map(|(n, (block, entity))| {
-                self.check(block, n, code, entity, &names, from, pcr_counter)
+                self.check(block, n, code, entity, &names, from, pcr_counter, da)
             })
             .collect()
     }
@@ -211,6 +215,7 @@ impl Sessions {
         names: &[u8],
         parameters: &[u8],
         pcr_counter: u32,
+        da: &mut Da,
     ) -> Result<Authorization, u32> {
         // Bits 3 and 4 are reserved (Part 2 `TPMA_SESSION`).
         if block.attributes & 0x18 != 0 {
@@ -234,9 +239,11 @@ impl Sessions {
             if !allowed {
                 return Err(in_session(RC_ATTRIBUTES, n));
             }
+            // Before the value or userWithAuth is looked at (Part 3 5.6).
+            da.admit(entity.guard)?;
             // Trailing zeros are not part of an authValue.
             if without_policy()? != trimmed(block.hmac) {
-                return Err(in_session(RC_BAD_AUTH, n));
+                return Err(da.failed(entity.guard, n));
             }
             return Ok(Authorization::Password);
         }
@@ -258,6 +265,18 @@ impl Sessions {
         if block.nonce.len() > nonce_tpm.len() {
             return Err(in_session(RC_NONCE, n));
         }
+        // A policy session that asked for no authValue neither meets the lockout nor counts (Part 4 `CheckAuthSession`).
+        let uses_auth = session
+            .policy
+            .is_none_or(|p| p.auth_value != AuthValue::Unused);
+        if uses_auth {
+            da.admit(entity.guard)?;
+        }
+        let guard = if uses_auth {
+            entity.guard
+        } else {
+            Guard::Exempt
+        };
         // The password of a policy that asked for one, which stands where the HMAC would.
         let mut password = None;
         let key = match session.policy {
@@ -287,7 +306,7 @@ impl Sessions {
             }
         };
         if password.is_some_and(|wanted| wanted != trimmed(block.hmac)) {
-            return Err(in_session(RC_BAD_AUTH, n));
+            return Err(da.failed(guard, n));
         }
         // An empty HMAC stands for the right one only when the key would be empty.
         let with_hmac = password.is_none() && (!block.hmac.is_empty() || !key.is_empty());
@@ -296,7 +315,7 @@ impl Sessions {
             let cp = hash(&[&code.to_be_bytes(), names, parameters]);
             mac(key, &[&cp, block.nonce, nonce_tpm, &[block.attributes]])?
                 .verify_slice(block.hmac)
-                .map_err(|_| in_session(RC_BAD_AUTH, n))?;
+                .map_err(|_| da.failed(guard, n))?;
         }
         Ok(Authorization::Hmac {
             slot,

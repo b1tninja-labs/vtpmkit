@@ -442,8 +442,8 @@ fn only_the_two_shapes_of_key_are_taken() {
     for (public, expected) in [
         (edit(1, 0x01), "TPM_RC_TYPE"),
         (edit(3, 0x0C), "TPM_RC_HASH"),
-        // noDA cleared.
-        (edit(6, 0x00), "TPM_RC_ATTRIBUTES"),
+        // fixedTPM cleared.
+        (edit(7, 0x70), "TPM_RC_ATTRIBUTES"),
         (template(SIGNING | 0x0001_0000, &[]), "TPM_RC_ATTRIBUTES"),
         (edit(17, 0x04), "TPM_RC_CURVE"),
         (edit(19, 0x20), "TPM_RC_KDF"),
