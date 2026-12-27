@@ -14,6 +14,7 @@
 //! - Part 3 15.5 and 17.2 (`TPM2_HMAC` and `TPM2_HMAC_Start`, in `keys.rs`), 17.4 to 17.7 (hash, event and HMAC
 //!   sequences, in `sequence.rs`).
 //! - Part 3 12.4 (`TPM2_ReadPublic`, in `keys.rs`) and 16.1 (`TPM2_GetRandom`).
+//! - Part 3 12.7 and 12.8 (`TPM2_Unseal`, `TPM2_ObjectChangeAuth`, in `keys/sealed.rs`).
 //! - Part 3 28.5 (`TPM2_EvictControl`, in `keys.rs`): "persistent" is for the life of the process; nothing is written to
 //!   disk. The platform's physical presence is not asked.
 //! - Part 3 12.3 and 20.1 (`TPM2_LoadExternal` of a public key, `TPM2_VerifySignature`, in `keys/external.rs`).
@@ -29,8 +30,8 @@
 //!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
 //!   SHA-256 only, as are policy and trial sessions; there is no parameter encryption (see `session.rs`).
 //! - The only policy assertions are `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`,
-//!   `PolicyOR`, `PolicySecret` and `PolicyAuthorize`, and only a signing key can
-//!   have an `authPolicy`: storage parents, NV indexes, PCRs and the hierarchies take no policy. No policy command
+//!   `PolicyOR`, `PolicySecret` and `PolicyAuthorize`, and only a signing key or a
+//!   sealed data object can have an `authPolicy`: storage parents, NV indexes, PCRs and the hierarchies take no policy. No policy command
 //!   takes an audit or decrypt session.
 //! - No endorsementAuth, hierarchy policy (so no lockoutPolicy) or `TPM2_HierarchyControl`.
 //! - No clock: dictionary attack recovery happens only as [`Device::time_passed`] says that time has.
@@ -50,15 +51,15 @@ use crate::codes::{
     CC_HIERARCHY_CHANGE_AUTH, CC_HMAC, CC_HMAC_START, CC_LOAD, CC_LOAD_EXTERNAL,
     CC_NV_DEFINE_SPACE, CC_NV_EXTEND, CC_NV_GLOBAL_WRITE_LOCK, CC_NV_INCREMENT, CC_NV_READ,
     CC_NV_READ_LOCK, CC_NV_READ_PUBLIC, CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE,
-    CC_NV_WRITE_LOCK, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE,
-    CC_POLICY_AUTHORIZE, CC_POLICY_COMMAND_CODE, CC_POLICY_GET_DIGEST, CC_POLICY_OR,
-    CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART, CC_POLICY_SECRET, CC_READ_PUBLIC,
-    CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION,
-    CC_STARTUP, CC_VERIFY_SIGNATURE, HT_NV_INDEX, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT,
-    RC_AUTH_MISSING, RC_AUTH_UNAVAILABLE, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE,
-    RC_DISABLED, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_ENDORSEMENT, RH_LOCKOUT,
-    RH_NULL, RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR,
-    SU_STATE, in_handle, in_parameter,
+    CC_NV_WRITE_LOCK, CC_OBJECT_CHANGE_AUTH, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ,
+    CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_AUTHORIZE, CC_POLICY_COMMAND_CODE,
+    CC_POLICY_GET_DIGEST, CC_POLICY_OR, CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART,
+    CC_POLICY_SECRET, CC_READ_PUBLIC, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN,
+    CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, CC_UNSEAL, CC_VERIFY_SIGNATURE, HT_NV_INDEX,
+    HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_AUTH_UNAVAILABLE, RC_BAD_TAG,
+    RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_DISABLED, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS,
+    RC_VALUE, RH_ENDORSEMENT, RH_LOCKOUT, RH_NULL, RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS,
+    ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle, in_parameter,
 };
 use crate::commands;
 use crate::crypto::random;
@@ -328,6 +329,15 @@ impl Device {
                 entity.name.extend_from_slice(&index.to_be_bytes());
                 entity
             }
+            // The one command here that takes the ADMIN role. The parent needs no authorization.
+            (CC_OBJECT_CHANGE_AUTH, _) => {
+                let mut entity = self.keys.admin_entity(handle)?;
+                index = take(rest)
+                    .map(u32::from_be_bytes)
+                    .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
+                entity.name.extend(self.keys.object_entity(index, 2)?.name);
+                entity
+            }
             (CC_CREATE_PRIMARY, _) => self.hierarchies.entity(handle, &[RH_OWNER])?,
             (CC_EVICT_CONTROL, _) => {
                 let mut entity = self.hierarchies.entity(handle, &[RH_OWNER, RH_PLATFORM])?;
@@ -395,6 +405,8 @@ impl Device {
             CC_CREATE => self.keys.create(handle, rest)?,
             CC_LOAD => self.keys.load(handle, rest)?,
             CC_SIGN => self.keys.sign(handle, rest)?,
+            CC_UNSEAL => self.keys.unseal(handle, rest)?,
+            CC_OBJECT_CHANGE_AUTH => self.keys.change_auth(handle, index, rest)?,
             CC_HMAC | CC_HMAC_START => self.hmac(code, handle, rest)?,
             CC_EVICT_CONTROL => self.evict_control(handle, index, rest)?,
             CC_NV_DEFINE_SPACE => {

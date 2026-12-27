@@ -33,14 +33,14 @@ use hmac::Mac;
 use sha2::{Digest, Sha384};
 
 use crate::codes::{
-    ALG_NULL, ALG_SHA256, ALG_SHA384, CC_POLICY_AUTH_VALUE, CC_POLICY_AUTHORIZE,
-    CC_POLICY_COMMAND_CODE, CC_POLICY_OR, CC_POLICY_PCR, CC_POLICY_SECRET, HMAC_SESSION_FIRST,
-    HT_POLICY_SESSION, HT_SESSIONS, POLICY_SESSION_FIRST, RC_ATTRIBUTES, RC_AUTH_MISSING,
-    RC_AUTH_UNAVAILABLE, RC_AUTHSIZE, RC_CPHASH, RC_FAILURE, RC_HANDLE, RC_HASH, RC_INSUFFICIENT,
-    RC_MODE, RC_NONCE, RC_NV_UNAVAILABLE, RC_PCR_CHANGED, RC_POLICY_CC, RC_POLICY_FAIL,
-    RC_REFERENCE_H0, RC_REFERENCE_S0, RC_RESERVED_BITS, RC_SESSION_HANDLES, RC_SIZE, RC_SYMMETRIC,
-    RC_TAG, RC_VALUE, RH_NULL, RS_PW, SE_HMAC, SE_POLICY, SE_TRIAL, ST_AUTH_SECRET, ST_VERIFIED,
-    in_handle, in_parameter, in_session,
+    ALG_NULL, ALG_SHA256, ALG_SHA384, CC_OBJECT_CHANGE_AUTH, CC_POLICY_AUTH_VALUE,
+    CC_POLICY_AUTHORIZE, CC_POLICY_COMMAND_CODE, CC_POLICY_OR, CC_POLICY_PCR, CC_POLICY_SECRET,
+    HMAC_SESSION_FIRST, HT_POLICY_SESSION, HT_SESSIONS, POLICY_SESSION_FIRST, RC_ATTRIBUTES,
+    RC_AUTH_MISSING, RC_AUTH_TYPE, RC_AUTH_UNAVAILABLE, RC_AUTHSIZE, RC_CPHASH, RC_FAILURE,
+    RC_HANDLE, RC_HASH, RC_INSUFFICIENT, RC_MODE, RC_NONCE, RC_NV_UNAVAILABLE, RC_PCR_CHANGED,
+    RC_POLICY_CC, RC_POLICY_FAIL, RC_REFERENCE_H0, RC_REFERENCE_S0, RC_RESERVED_BITS,
+    RC_SESSION_HANDLES, RC_SIZE, RC_SYMMETRIC, RC_TAG, RC_VALUE, RH_NULL, RS_PW, SE_HMAC,
+    SE_POLICY, SE_TRIAL, ST_AUTH_SECRET, ST_VERIFIED, in_handle, in_parameter, in_session,
 };
 use crate::commands;
 use crate::crypto::{DIGEST, hash, hmac, mac, random};
@@ -216,6 +216,16 @@ fn blocks<'a>(from: &mut &'a [u8], wanted: usize) -> Result<Vec<Block<'a>>, u32>
     }
 }
 
+/// The `authValue` of an entity, if it alone authorizes the role that the command takes (Part 3 5.6): with userWithAuth
+/// CLEAR it does not. For the ADMIN role, `user_with_auth` in the entity says that adminWithPolicy is CLEAR.
+fn auth_value(entity: &Entity, admin: bool, n: u32) -> Result<&[u8], u32> {
+    match (entity.user_with_auth, admin) {
+        (true, _) => Ok(&entity.auth),
+        (false, true) => Err(RC_AUTH_TYPE),
+        (false, false) => Err(in_session(RC_POLICY_FAIL, n)),
+    }
+}
+
 impl Sessions {
     /// Checks the authorization of a command on the `entities` of its handles that need it; `from` is left at the
     /// parameters. `cpHash` takes the entities' Names one after the other.
@@ -256,14 +266,8 @@ impl Sessions {
         }
         // continueSession is the only attribute implemented; a password allows no other.
         let allowed = block.attributes & !CONTINUE == 0;
-        // With userWithAuth CLEAR the authValue alone authorizes nothing (Part 3 5.6).
-        let without_policy = || {
-            if entity.user_with_auth {
-                Ok(entity.auth.as_slice())
-            } else {
-                Err(in_session(RC_POLICY_FAIL, n))
-            }
-        };
+        let admin = code == CC_OBJECT_CHANGE_AUTH;
+        let without_policy = || auth_value(entity, admin, n);
 
         if block.handle == RS_PW {
             if !block.nonce.is_empty() {
@@ -325,7 +329,8 @@ impl Sessions {
                     return Err(in_session(RC_POLICY_CC, n));
                 }
                 // An empty authPolicy is no digest's equal.
-                if wanted != policy.digest {
+                // The ADMIN role also asks for TPM2_PolicyCommandCode (Part 4 `CheckPolicyAuthSession`).
+                if wanted != policy.digest || admin && policy.command_code.is_none() {
                     return Err(in_session(RC_POLICY_FAIL, n));
                 }
                 // After the digest, as Part 3 5.6 lists them.

@@ -188,6 +188,7 @@ impl Keys {
             name: name.clone(),
             auth: Vec::new(),
             policy: policy.to_vec(),
+            secrets: super::Secrets::default(),
             user_with_auth: false,
             hierarchy,
             // It has no authorization to guess.
@@ -218,7 +219,9 @@ impl Keys {
             Kind::External(key) => key.as_ref(),
             // The HMAC of an HMAC key is not verified here, and only an ECDSA signature gets this far.
             Kind::Hmac(_) => return Err(in_parameter(RC_SCHEME, 2)),
-            Kind::Storage(_) | Kind::Sequence(_) => return Err(in_handle(RC_ATTRIBUTES, 1)),
+            Kind::Storage(_) | Kind::Sealed | Kind::Sequence(_) => {
+                return Err(in_handle(RC_ATTRIBUTES, 1));
+            }
         };
         let bad = in_parameter(RC_SIGNATURE, 2);
         // Refuses zero and what is not below the order of the curve.

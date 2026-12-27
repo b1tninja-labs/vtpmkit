@@ -1,21 +1,22 @@
-//! ECC P-256 and HMAC keys. The device's own are under the owner hierarchy: `TPM2_CreatePrimary`, `TPM2_Create`,
-//! `TPM2_Load`, `TPM2_ReadPublic`, `TPM2_Sign` (ECC), `TPM2_HMAC` and `TPM2_EvictControl`. A caller's public key, and
-//! verification, are in `external.rs`.
+//! ECC P-256 keys, HMAC keys and sealed data objects. The device's own are under the owner hierarchy:
+//! `TPM2_CreatePrimary`, `TPM2_Create`, `TPM2_Load`, `TPM2_ReadPublic`, `TPM2_Sign` (ECC), `TPM2_HMAC` and
+//! `TPM2_EvictControl`. A caller's public key, and verification, are in `external.rs`; `TPM2_Unseal` and
+//! `TPM2_ObjectChangeAuth` are in `sealed.rs`.
 //!
 //! Basis: Library Rev 01.59 Part 3 12.1, 12.2, 20.2 and 24.1; Part 1 22.2 to 22.5 (the private area), 26.5 (Qualified
 //! Name), 27.8 (creation data); Part 2 `TPMT_PUBLIC`, `TPMA_OBJECT`, `TPMS_CREATION_DATA`, `TPMT_TK_CREATION`.
 //!
-//! Only three shapes of key are taken: a storage parent (ECC, restricted, decrypt, AES-128-CFB), an unrestricted ECC
+//! Only four shapes of object are taken, the fourth being a sealed data object (`sealed.rs`): a storage parent (ECC, restricted, decrypt, AES-128-CFB), an unrestricted ECC
 //! signing key (ECDSA with SHA-256) and an unrestricted keyedHash signing key, which is an HMAC key with the scheme HMAC
-//! over SHA-256 (Part 4 `SchemeChecks` allows a key that only signs no other). All are `fixedTPM`, `fixedParent` and
-//! `sensitiveDataOrigin`; with `noDA` clear, dictionary attack protection covers the key's `authValue` (`da.rs`). A
+//! over SHA-256 (Part 4 `SchemeChecks` allows a key that only signs no other). All are `fixedTPM` and `fixedParent`, the
+//! keys `sensitiveDataOrigin` too; with `noDA` clear, dictionary attack protection covers the key's `authValue` (`da.rs`). A
 //! storage parent has `userWithAuth` and no `authPolicy`; a signing key may clear the one and name the other (Part 1
 //! 19.7).
 //!
 //! An HMAC key is 32 octets that only the device has: random for a child, derived under a label of its own for a primary.
 //! A caller cannot supply one (`sensitiveDataOrigin`), so it is never a proof, a `seedValue` or a key that protects a
-//! private area or a session, and `TPM2_HMAC` cannot make a ticket or any other HMAC that the device trusts. Sealed data
-//! objects, derivation parents and keyedHash keys that decrypt are not taken.
+//! private area or a session, and `TPM2_HMAC` cannot make a ticket or any other HMAC that the device trusts. Derivation
+//! parents and keyedHash keys that decrypt are not taken.
 //!
 //! The seed and proof of the owner hierarchy are random, held in memory, and lost with the device. A primary key is
 //! derived from the seed and the whole template by a derivation of this device's own; no other TPM derives the same key.
@@ -54,11 +55,13 @@ const SLOTS: usize = 3;
 const PERSISTENT: usize = 7;
 
 mod external;
+mod sealed;
 
 const FIXED_TPM: u32 = 1 << 1;
 const FIXED_PARENT: u32 = 1 << 4;
 const SENSITIVE_DATA_ORIGIN: u32 = 1 << 5;
 const USER_WITH_AUTH: u32 = 1 << 6;
+const ADMIN_WITH_POLICY: u32 = 1 << 7;
 const NO_DA: u32 = 1 << 10;
 const RESTRICTED: u32 = 1 << 16;
 const DECRYPT: u32 = 1 << 17;
@@ -66,6 +69,10 @@ const SIGN: u32 = 1 << 18;
 const COMMON: u32 = FIXED_TPM | FIXED_PARENT | SENSITIVE_DATA_ORIGIN | USER_WITH_AUTH | NO_DA;
 const STORAGE: u32 = COMMON | RESTRICTED | DECRYPT;
 const SIGNING: u32 = COMMON | SIGN;
+/// What a sealed data object has to have; `userWithAuth`, `adminWithPolicy` and `noDA` are the caller's choice.
+const SEALED: u32 = FIXED_TPM | FIXED_PARENT;
+/// The most data a sealed object holds: `MAX_SYM_DATA` (Part 2 `TPMU_SENSITIVE_CREATE`).
+const MOST_SEALED: usize = 128;
 
 #[derive(Default)]
 pub(crate) struct Keys {
@@ -105,12 +112,22 @@ struct Object {
     auth: Vec<u8>,
     /// Empty, or the digest that a policy session has to hold.
     policy: Vec<u8>,
+    /// What a private area of the object carries besides `auth`.
+    secrets: Secrets,
     user_with_auth: bool,
     /// The hierarchy whose proof a ticket about this object takes; `TPM_RH_NULL` for none.
     hierarchy: u32,
     /// `Exempt` with `noDA`, else `Counted`.
     guard: Guard,
     kind: Kind,
+}
+
+/// The `seedValue` and private part of a `TPMT_SENSITIVE`, kept for `TPM2_ObjectChangeAuth`, and the data of a sealed
+/// object. Both are empty for an object with no private area.
+#[derive(Clone, Default)]
+struct Secrets {
+    seed_value: Vec<u8>,
+    private: Vec<u8>,
 }
 
 enum Kind {
@@ -123,6 +140,8 @@ enum Kind {
     },
     /// A keyedHash signing key: the HMAC key.
     Hmac([u8; DIGEST]),
+    /// A sealed data object: the caller's data, its private part, is a key of nothing.
+    Sealed,
     /// A public key that `TPM2_LoadExternal` brought, with no private part.
     External(Box<VerifyingKey>),
     /// A hash or event sequence, which has no public area and an empty Name.
@@ -138,6 +157,8 @@ enum Shape {
     Signing,
     /// A keyedHash signing key.
     Hmac,
+    /// A sealed data object: a keyedHash object that neither signs nor decrypts.
+    Sealed,
 }
 
 /// A `TPMT_PUBLIC` that this device takes.
@@ -184,7 +205,7 @@ fn public(octets: &[u8], n: u32) -> Result<Public<'_>, u32> {
     let bad = |code| in_parameter(code, n);
     let mut from = octets;
     let word = |from: &mut &[u8]| take(from).map(u16::from_be_bytes).ok_or(short);
-    let hmac = match word(&mut from)? {
+    let keyed = match word(&mut from)? {
         ALG_ECC => false,
         ALG_KEYEDHASH => true,
         _ => return Err(bad(RC_TYPE)),
@@ -194,9 +215,11 @@ fn public(octets: &[u8], n: u32) -> Result<Public<'_>, u32> {
     }
     let attributes = u32::from_be_bytes(take(&mut from).ok_or(short)?);
     let user_with_auth = attributes & USER_WITH_AUTH != 0;
+    let chosen = NO_DA | USER_WITH_AUTH | ADMIN_WITH_POLICY;
     let shape = match attributes {
-        _ if !hmac && attributes | NO_DA == STORAGE => Shape::Storage,
-        _ if attributes | NO_DA | USER_WITH_AUTH == SIGNING && hmac => Shape::Hmac,
+        _ if !keyed && attributes | NO_DA == STORAGE => Shape::Storage,
+        _ if attributes & !chosen == SEALED && keyed => Shape::Sealed,
+        _ if attributes | NO_DA | USER_WITH_AUTH == SIGNING && keyed => Shape::Hmac,
         _ if attributes | NO_DA | USER_WITH_AUTH == SIGNING => Shape::Signing,
         _ => return Err(bad(RC_ATTRIBUTES)),
     };
@@ -210,8 +233,8 @@ fn public(octets: &[u8], n: u32) -> Result<Public<'_>, u32> {
     if !policy.is_empty() && policy.len() != DIGEST {
         return Err(bad(RC_SIZE));
     }
-    if hmac {
-        keyed_hash_scheme(&mut from, n)?;
+    if keyed {
+        keyed_hash_scheme(&mut from, shape, n)?;
         let head = octets.get(..octets.len() - from.len()).unwrap_or_default();
         let unique = buffer(&mut from).ok_or(short)?;
         if unique.len() > DIGEST || !from.is_empty() {
@@ -279,15 +302,19 @@ const fn guard(attributes: u32) -> Guard {
     }
 }
 
-/// The `TPMT_KEYEDHASH_SCHEME` of a key that only signs, in parameter `n`: HMAC with SHA-256, the only hash taken.
-fn keyed_hash_scheme(from: &mut &[u8], n: u32) -> Result<(), u32> {
+/// The `TPMT_KEYEDHASH_SCHEME` in parameter `n`: HMAC with SHA-256, the only hash taken, for a key that only signs, and
+/// none for a sealed data object (Part 4 `SchemeChecks`).
+fn keyed_hash_scheme(from: &mut &[u8], shape: Shape, n: u32) -> Result<(), u32> {
     let bad = |code| in_parameter(code, n);
     let mut word = || {
         take(from)
             .map(u16::from_be_bytes)
             .ok_or(bad(RC_INSUFFICIENT))
     };
+    let sealed = shape == Shape::Sealed;
     match word()? {
+        ALG_NULL if sealed => Ok(()),
+        ALG_HMAC | ALG_XOR if sealed => Err(bad(RC_SCHEME)),
         ALG_HMAC if word()? == ALG_SHA256 => Ok(()),
         ALG_HMAC => Err(bad(RC_HASH)),
         ALG_NULL | ALG_XOR => Err(bad(RC_SCHEME)),
@@ -321,6 +348,8 @@ fn key_pair(private: &[u8]) -> Option<(SigningKey, [u8; DIGEST], [u8; DIGEST])> 
 /// The parameters that `TPM2_Create` and `TPM2_CreatePrimary` share.
 struct Creation<'a> {
     auth: &'a [u8],
+    /// What a sealed data object is to hold; empty for a key.
+    data: &'a [u8],
     template: &'a [u8],
     public: Public<'a>,
     outside: &'a [u8],
@@ -335,19 +364,18 @@ fn creation(mut from: &[u8]) -> Result<Creation<'_>, u32> {
         return Err(in_parameter(RC_SIZE, 1));
     }
     let auth = trimmed(auth);
-    if auth.len() > DIGEST {
+    if auth.len() > DIGEST || data.len() > MOST_SEALED {
         return Err(in_parameter(RC_SIZE, 1));
     }
     let template = buffer(&mut from).ok_or(short(2))?;
     let public = public(template, 2)?;
-    // No key takes data from the caller. For a keyedHash key it is at odds with `sensitiveDataOrigin` (Part 3 12.1).
-    if !data.is_empty() {
-        let code = if public.shape == Shape::Hmac {
-            RC_ATTRIBUTES
-        } else {
-            RC_VALUE
-        };
-        return Err(in_parameter(code, 1));
+    // A sealed data object has to be given its data (Part 3 12.1, Part 4 `CreateChecks`). No key takes data from the
+    // caller: for a keyedHash key it is at odds with `sensitiveDataOrigin`.
+    match (public.shape, data.is_empty()) {
+        (Shape::Sealed, true) => return Err(in_parameter(RC_ATTRIBUTES, 2)),
+        (Shape::Sealed, false) | (_, true) => {}
+        (Shape::Hmac, false) => return Err(in_parameter(RC_ATTRIBUTES, 1)),
+        (_, false) => return Err(in_parameter(RC_VALUE, 1)),
     }
     let outside = buffer(&mut from).ok_or(short(3))?;
     // sizeof(TPMT_HA) with the largest hash here, SHA-384.
@@ -361,6 +389,7 @@ fn creation(mut from: &[u8]) -> Result<Creation<'_>, u32> {
     end(from)?;
     Ok(Creation {
         auth,
+        data,
         template,
         public,
         outside,
@@ -513,6 +542,7 @@ impl Object {
         let kind = match &self.kind {
             Kind::Storage(seed) => Kind::Storage(*seed),
             Kind::Hmac(key) => Kind::Hmac(*key),
+            Kind::Sealed => Kind::Sealed,
             Kind::Signing { key, schemed } => Kind::Signing {
                 key: key.clone(),
                 schemed: *schemed,
@@ -525,6 +555,7 @@ impl Object {
             qualified_name: self.qualified_name.clone(),
             auth: self.auth.clone(),
             policy: self.policy.clone(),
+            secrets: self.secrets.clone(),
             user_with_auth: self.user_with_auth,
             hierarchy: self.hierarchy,
             guard: self.guard,
@@ -576,6 +607,7 @@ impl Keys {
             qualified_name: Vec::new(),
             auth: auth.to_vec(),
             policy: Vec::new(),
+            secrets: Secrets::default(),
             user_with_auth: true,
             hierarchy: RH_NULL,
             // Never protected (Part 1 19.8.1).
@@ -722,12 +754,29 @@ impl Keys {
         let owner = self.owner()?;
         // All of the template, unique included, and nothing else that the caller chose.
         let template = hash(&[wanted.template]);
-        let (kind, public) = if wanted.public.shape == Shape::Hmac {
+        let (kind, secrets, public) = if wanted.public.shape == Shape::Sealed {
+            // Template and data, as the reference code seeds its generator with both (Part 3 24.1 actions).
+            let data = hash(&[wanted.data]);
+            let seed_value: [u8; DIGEST] =
+                kdfa(&owner.seed, "vtpm sealed seedValue", &template, &data)?;
+            let unique = keyed_unique(&seed_value, wanted.data);
+            let secrets = Secrets {
+                seed_value: seed_value.to_vec(),
+                private: wanted.data.to_vec(),
+            };
+            let public = keyed_octets(wanted.public.head, &unique);
+            (Kind::Sealed, secrets, public)
+        } else if wanted.public.shape == Shape::Hmac {
             // A label of its own: nothing else derived from the seed is this key.
             let key = kdfa(&owner.seed, "vtpm hmac key", &template, &[])?;
             let seed_value: [u8; DIGEST] = kdfa(&owner.seed, "vtpm seedValue", &template, &[])?;
             let unique = keyed_unique(&seed_value, &key);
-            (Kind::Hmac(key), keyed_octets(wanted.public.head, &unique))
+            let secrets = Secrets {
+                seed_value: seed_value.to_vec(),
+                private: key.to_vec(),
+            };
+            let public = keyed_octets(wanted.public.head, &unique);
+            (Kind::Hmac(key), secrets, public)
         } else {
             let (key, x, y) = (0u32..16)
                 .find_map(|counter| {
@@ -749,7 +798,9 @@ impl Keys {
                     schemed: wanted.public.schemed,
                 }
             };
-            (kind, public_octets(wanted.public.head, &x, &y))
+            // A primary key's private area is never made, so there is nothing to keep for one.
+            let public = public_octets(wanted.public.head, &x, &y);
+            (kind, Secrets::default(), public)
         };
         let hierarchy = RH_OWNER.to_be_bytes();
         let mut out = Vec::new();
@@ -762,6 +813,7 @@ impl Keys {
             name,
             auth: wanted.auth.to_vec(),
             policy: wanted.public.policy.to_vec(),
+            secrets,
             user_with_auth: wanted.public.user_with_auth,
             hierarchy: RH_OWNER,
             guard: wanted.public.guard,
@@ -780,18 +832,23 @@ impl Keys {
             return Err(in_handle(RC_TYPE, 1));
         };
         let wanted = creation(parameters)?;
-        let (private, seed_value, public, alg) = if wanted.public.shape == Shape::Hmac {
-            let key = random::<DIGEST>()?;
+        let shape = wanted.public.shape;
+        let (private, seed_value, public, alg) = if matches!(shape, Shape::Hmac | Shape::Sealed) {
+            let secret = if shape == Shape::Sealed {
+                wanted.data.to_vec()
+            } else {
+                random::<DIGEST>()?.to_vec()
+            };
             let seed_value = random::<DIGEST>()?.to_vec();
-            let unique = keyed_unique(&seed_value, &key);
+            let unique = keyed_unique(&seed_value, &secret);
             let public = keyed_octets(wanted.public.head, &unique);
-            (key, seed_value, public, ALG_KEYEDHASH)
+            (secret, seed_value, public, ALG_KEYEDHASH)
         } else {
             let (private, x, y) = loop {
                 let private = random::<DIGEST>()?;
                 // Fails only for zero or a value not below the order of the curve.
                 if let Some((_, x, y)) = key_pair(&private) {
-                    break (private, x, y);
+                    break (private.to_vec(), x, y);
                 }
             };
             let seed_value = if wanted.public.shape == Shape::Storage {
@@ -841,7 +898,7 @@ impl Keys {
         } = unwrap(
             seed,
             &name,
-            if area.shape == Shape::Hmac {
+            if matches!(area.shape, Shape::Hmac | Shape::Sealed) {
                 ALG_KEYEDHASH
             } else {
                 ALG_ECC
@@ -849,7 +906,17 @@ impl Keys {
             wrapped,
         )?;
         let binding = in_parameter(RC_BINDING, 1);
-        let kind = if area.shape == Shape::Hmac {
+        let secrets = Secrets {
+            seed_value: seed_value.clone(),
+            private: private.clone(),
+        };
+        let kind = if area.shape == Shape::Sealed {
+            let holds = (1..=MOST_SEALED).contains(&private.len());
+            if !holds || area.x != keyed_unique(&seed_value, &private) {
+                return Err(binding);
+            }
+            Kind::Sealed
+        } else if area.shape == Shape::Hmac {
             let key = <[u8; DIGEST]>::try_from(private).map_err(|_| binding)?;
             if area.x != keyed_unique(&seed_value, &key) {
                 return Err(binding);
@@ -879,6 +946,7 @@ impl Keys {
             qualified_name,
             auth,
             policy: area.policy.to_vec(),
+            secrets,
             user_with_auth: area.user_with_auth,
             hierarchy,
             guard: area.guard,
@@ -957,8 +1025,11 @@ impl Keys {
     /// which has been read. Every HMAC key here is unrestricted, signs and has the scheme HMAC with SHA-256.
     fn keyed(&self, handle: u32, alg: u16) -> Result<Hmac<Sha256>, u32> {
         let object = self.object(handle).ok_or(RC_REFERENCE_H0)?;
-        let Kind::Hmac(key) = &object.kind else {
-            return Err(in_handle(RC_TYPE, 1));
+        let key = match &object.kind {
+            Kind::Hmac(key) => key,
+            // A keyedHash object that does not sign (Part 3 15.5 actions).
+            Kind::Sealed => return Err(in_handle(RC_KEY, 1)),
+            _ => return Err(in_handle(RC_TYPE, 1)),
         };
         // TPM_ALG_NULL stands for the key's own; another hash is at odds with it.
         if alg != ALG_NULL && alg != ALG_SHA256 {
@@ -1102,6 +1173,34 @@ mod tests {
         );
     }
 
+    /// The parameters of a creation command for a sealed object that holds `data`, with no password.
+    fn sealed_creation(data: &[u8]) -> Vec<u8> {
+        let template = [0, 8, 0, 0x0B, 0, 0, 4, 0x52, 0, 0, 0, 0x10, 0, 0];
+        let mut sensitive = vec![0, 0];
+        push_buffer(&mut sensitive, data);
+        let mut out = Vec::new();
+        push_buffer(&mut out, &sensitive);
+        push_buffer(&mut out, &template);
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        out
+    }
+
+    /// The `seedValue` of a sealed primary object is of its data as well as of its template.
+    #[test]
+    fn a_sealed_primarys_seed_value_depends_on_its_data() {
+        let mut keys = Keys::default();
+        let mut seed_value = |data: &[u8]| {
+            let out = keys.create_primary(&sealed_creation(data)).unwrap();
+            let handle = out.handle.unwrap();
+            let value = keys.object(handle).unwrap().secrets.seed_value.clone();
+            keys.flush(handle).unwrap();
+            value
+        };
+        let first = seed_value(b"one");
+        assert_eq!(seed_value(b"one"), first);
+        assert_ne!(seed_value(b"two"), first);
+    }
+
     /// Only a private area made with the parent's own keys gets this far, so these two checks are reached here.
     #[test]
     fn a_private_area_of_another_kind_or_secret_is_not_loaded() {
@@ -1114,12 +1213,39 @@ mod tests {
                 qualified_name: Vec::new(),
                 auth: Vec::new(),
                 policy: Vec::new(),
+                secrets: Secrets::default(),
                 user_with_auth: true,
                 hierarchy: RH_OWNER,
                 guard: Guard::Exempt,
                 kind: Kind::Storage(seed),
             })
             .unwrap();
+        // A sealed object's public area too: its data has to be what unique says, and 1 to 128 octets.
+        for (data, taken) in [
+            (&[7; 1][..], true),
+            (&[7; 128], true),
+            (&[], false),
+            (&[7; 129], false),
+        ] {
+            let seed_value = [4; DIGEST];
+            let head = [0, 8, 0, 0x0B, 0, 0, 4, 0x52, 0, 0, 0, 0x10];
+            let public = keyed_octets(&head, &keyed_unique(&seed_value, data));
+            for (secret, taken) in [(data, taken), (b"other", false)] {
+                let name = name_of(&[&public]);
+                let wrapped = wrap(&seed, &name, ALG_KEYEDHASH, &[], &seed_value, secret).unwrap();
+                let mut parameters = Vec::new();
+                push_buffer(&mut parameters, &wrapped);
+                push_buffer(&mut parameters, &public);
+                let loaded = keys
+                    .load(parent, &parameters)
+                    .map(|out| out.handle.unwrap());
+                if taken {
+                    keys.flush(loaded.unwrap()).unwrap();
+                } else {
+                    assert_eq!(loaded, Err(in_parameter(RC_BINDING, 1)));
+                }
+            }
+        }
         let (seed_value, key) = ([4; DIGEST], [5; DIGEST]);
         let head = [0, 8, 0, 0x0B, 0, 4, 4, 0x72, 0, 0, 0, 5, 0, 0x0B];
         let public = keyed_octets(&head, &keyed_unique(&seed_value, &key));
