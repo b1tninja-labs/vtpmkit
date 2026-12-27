@@ -4,6 +4,8 @@
 //! The HMACs are computed here from FIPS 198-1's definition, and response codes are written as their values. Nothing is
 //! a result about any other TPM.
 
+use core::time::Duration;
+
 use sha2::{Digest, Sha256};
 use tpmkit::constants::{CommandCode, PermanentHandle, ResponseCode, SessionType, StartupType};
 use tpmkit::framing::{
@@ -327,6 +329,8 @@ fn each_value_is_changed_by_its_own_and_no_other() {
     for who in [OWNER, PLATFORM, LOCKOUT] {
         for other in [OWNER, PLATFORM, LOCKOUT] {
             let right = is_auth(&mut device, who, &other.to_be_bytes());
+            // A wrong lockoutAuth shuts lockout for a while.
+            device.time_passed(Duration::from_secs(1000));
             assert_eq!(right, who == other, "{who:#x} with {other:#x}");
         }
     }
@@ -334,6 +338,7 @@ fn each_value_is_changed_by_its_own_and_no_other() {
     assert_eq!(change(&mut device, OWNER, b"x", b"y"), Err(BAD_AUTH));
     assert_eq!(change(&mut device, PLATFORM, b"x", b"y"), Err(BAD_AUTH));
     assert_eq!(change(&mut device, LOCKOUT, b"x", b"y"), Err(AUTH_FAIL));
+    device.time_passed(Duration::from_secs(1000));
     assert_eq!(clear(&mut device, LOCKOUT, b"x"), Err(AUTH_FAIL));
 }
 

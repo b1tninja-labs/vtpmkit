@@ -5,8 +5,8 @@
 //! Name), 27.8 (creation data); Part 2 `TPMT_PUBLIC`, `TPMA_OBJECT`, `TPMS_CREATION_DATA`, `TPMT_TK_CREATION`.
 //!
 //! Only two shapes of key are taken: a storage parent (restricted, decrypt, AES-128-CFB) and an unrestricted signing key
-//! (ECDSA with SHA-256). Both are `fixedTPM`, `fixedParent`, `sensitiveDataOrigin` and `noDA`: there is
-//! no dictionary attack protection, so a key that asks for it is refused rather than left unprotected. A storage parent
+//! (ECDSA with SHA-256). Both are `fixedTPM`, `fixedParent` and `sensitiveDataOrigin`; with `noDA` clear, dictionary
+//! attack protection covers the key's `authValue` (`da.rs`). A storage parent
 //! has `userWithAuth` and no `authPolicy`; a signing key may clear the one and name the other (Part 1 19.7).
 //!
 //! The seed and proof of the owner hierarchy are random, held in memory, and lost with the device. A primary key is
@@ -33,6 +33,7 @@ use crate::codes::{
     ST_CREATION, ST_HASHCHECK, TRANSIENT_FIRST, in_handle, in_parameter,
 };
 use crate::crypto::{DIGEST, cfb, hash, hmac, kdfa, mac, random};
+use crate::da::Guard;
 use crate::hash as hash_check;
 use crate::sequence::Sequence;
 use crate::wire::{buffer, end, push_buffer, take};
@@ -97,6 +98,8 @@ struct Object {
     user_with_auth: bool,
     /// The hierarchy whose proof a ticket about this object takes; `TPM_RH_NULL` for none.
     hierarchy: u32,
+    /// `Exempt` with `noDA`, else `Counted`.
+    guard: Guard,
     kind: Kind,
 }
 
@@ -120,6 +123,8 @@ struct Public<'a> {
     schemed: bool,
     policy: &'a [u8],
     user_with_auth: bool,
+    /// What `noDA` says.
+    guard: Guard,
     /// Every octet before `unique`.
     head: &'a [u8],
     x: &'a [u8],
@@ -133,6 +138,8 @@ pub(crate) struct Entity {
     /// Nothing for an entity that a policy session cannot authorize here.
     pub(crate) policy: Option<Vec<u8>>,
     pub(crate) user_with_auth: bool,
+    /// What a wrong `authValue` costs.
+    pub(crate) guard: Guard,
 }
 
 /// What a command returns besides its authorization.
@@ -161,8 +168,8 @@ fn public(octets: &[u8], n: u32) -> Result<Public<'_>, u32> {
     let attributes = u32::from_be_bytes(take(&mut from).ok_or(short)?);
     let user_with_auth = attributes & USER_WITH_AUTH != 0;
     let storage = match attributes {
-        STORAGE => true,
-        _ if attributes | USER_WITH_AUTH == SIGNING => false,
+        _ if attributes | NO_DA == STORAGE => true,
+        _ if attributes | NO_DA | USER_WITH_AUTH == SIGNING => false,
         _ => return Err(bad(RC_ATTRIBUTES)),
     };
     let policy = buffer(&mut from).ok_or(short)?;
@@ -209,6 +216,11 @@ fn public(octets: &[u8], n: u32) -> Result<Public<'_>, u32> {
         schemed,
         policy,
         user_with_auth,
+        guard: if attributes & NO_DA != 0 {
+            Guard::Exempt
+        } else {
+            Guard::Counted
+        },
         head,
         x,
         y,
@@ -420,6 +432,7 @@ impl Object {
             policy: self.policy.clone(),
             user_with_auth: self.user_with_auth,
             hierarchy: self.hierarchy,
+            guard: self.guard,
             kind,
         })
     }
@@ -456,6 +469,7 @@ impl Keys {
             auth: object.auth.clone(),
             policy: (!sequence).then(|| object.policy.clone()),
             user_with_auth: object.user_with_auth,
+            guard: object.guard,
         })
     }
 
@@ -469,6 +483,8 @@ impl Keys {
             policy: Vec::new(),
             user_with_auth: true,
             hierarchy: RH_NULL,
+            // Never protected (Part 1 19.8.1).
+            guard: Guard::Exempt,
             kind: Kind::Sequence(Box::new(sequence)),
         })
     }
@@ -641,6 +657,7 @@ impl Keys {
             policy: wanted.public.policy.to_vec(),
             user_with_auth: wanted.public.user_with_auth,
             hierarchy: RH_OWNER,
+            guard: wanted.public.guard,
             kind,
         })?;
         Ok(Output {
@@ -730,6 +747,7 @@ impl Keys {
             policy: area.policy.to_vec(),
             user_with_auth: area.user_with_auth,
             hierarchy,
+            guard: area.guard,
             kind,
         })?;
         Ok(Output {

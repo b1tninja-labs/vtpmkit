@@ -15,7 +15,7 @@ use vtpmkit::Device;
 const OWNER: u32 = 0x4000_0001;
 
 /// Every command the device implements, as `TPM_CAP_COMMANDS` names it. A new command needs its `TPMA_CC` here.
-const COMMANDS: [u32; 41] = [
+const COMMANDS: [u32; 43] = [
     0x0440_0120, // EvictControl
     0x0440_0122, // NV_UndefineSpace
     0x02C0_0126, // Clear
@@ -27,6 +27,8 @@ const COMMANDS: [u32; 41] = [
     0x0440_0135, // NV_SetBits
     0x0440_0136, // NV_Extend
     0x0440_0137, // NV_Write
+    0x0240_0139, // DictionaryAttackLockReset
+    0x0240_013A, // DictionaryAttackParameters
     0x0240_013C, // PCR_Event
     0x0240_013D, // PCR_Reset
     0x0300_013E, // SequenceComplete
@@ -165,11 +167,11 @@ fn the_commands_are_listed_with_their_attributes() {
     for first in [0x144, 0x13F] {
         assert_eq!(
             commands(&mut device, first, 2),
-            (true, COMMANDS[14..16].to_vec()),
+            (true, COMMANDS[16..18].to_vec()),
             "{first:#x}"
         );
     }
-    assert_eq!(commands(&mut device, 0x18C, 1), (false, vec![COMMANDS[40]]));
+    assert_eq!(commands(&mut device, 0x18C, 1), (false, vec![COMMANDS[42]]));
     assert_eq!(commands(&mut device, 0x18D, 9), (false, Vec::new()));
     assert_eq!(commands(&mut device, 0, 0), (true, Vec::new()));
 }

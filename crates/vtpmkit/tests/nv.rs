@@ -405,16 +405,8 @@ fn only_ordinary_indexes_that_can_be_used_are_defined() {
         (INDEX, BY_OWNER | EXTEND, 8, b"", "TPM_RC_SIZE"),
         (INDEX, BY_OWNER | EXTEND, 48, b"", "TPM_RC_SIZE"),
         (INDEX, OWNERWRITE | COUNTER, 8, b"", "TPM_RC_ATTRIBUTES"),
-        (
-            INDEX,
-            AUTHWRITE | AUTHREAD | BITS,
-            8,
-            b"",
-            "TPM_RC_ATTRIBUTES",
-        ),
         (INDEX, OWNERWRITE, 8, b"", "TPM_RC_ATTRIBUTES"),
         (INDEX, OWNERREAD, 8, b"", "TPM_RC_ATTRIBUTES"),
-        (INDEX, AUTHWRITE | AUTHREAD, 8, b"", "TPM_RC_ATTRIBUTES"),
         (INDEX, BY_OWNER, 2049, b"", "TPM_RC_SIZE"),
         (INDEX, BY_OWNER, 8, &[1; 33], "TPM_RC_SIZE"),
         (0x8100_0001, BY_OWNER, 8, b"", "TPM_RC_VALUE"),
@@ -590,15 +582,6 @@ fn an_owner_hmac_covers_the_owner_handle_and_the_index_name() {
     let index = name_of(&public(INDEX, BY_OWNER, 8));
     let names = [&OWNER.to_be_bytes()[..], &index].concat();
     session_write(&mut device, OWNER, &[], &names).unwrap();
-}
-
-#[test]
-fn an_index_that_its_password_can_use_at_all_needs_no_da() {
-    let mut device = started();
-    for attributes in [OWNERWRITE | AUTHREAD, AUTHWRITE | OWNERREAD] {
-        let code = define(&mut device, INDEX, attributes, 8, &[]).unwrap_err();
-        assert_eq!(name(code), "TPM_RC_ATTRIBUTES", "{attributes:#x}");
-    }
 }
 
 #[test]

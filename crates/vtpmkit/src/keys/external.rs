@@ -29,6 +29,7 @@ use crate::codes::{
     in_parameter,
 };
 use crate::crypto::{DIGEST, hmac};
+use crate::da::Guard;
 use crate::hash::hierarchy;
 use crate::wire::{buffer, end, push_buffer, take};
 
@@ -170,6 +171,8 @@ impl Keys {
             policy: policy.to_vec(),
             user_with_auth: false,
             hierarchy,
+            // It has no authorization to guess.
+            guard: Guard::Exempt,
             kind: Kind::External(Box::new(key)),
         })?;
         let mut out = handle.to_be_bytes().to_vec();

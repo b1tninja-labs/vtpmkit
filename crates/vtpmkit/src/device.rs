@@ -10,6 +10,7 @@
 //!   `capability.rs`), and sessions and policy commands (11.2, 23.6, 23.7, 23.11, 23.17 to 23.19), in `session.rs`. The commands
 //!   taken are the rows of `commands.rs`.
 //! - Part 3 24.6 to 24.8 (`TPM2_Clear`, `ClearControl`, `HierarchyChangeAuth`, in `hierarchy.rs`).
+//! - Part 3 25.2 and 25.3 (`TPM2_DictionaryAttackLockReset`, `DictionaryAttackParameters`), with lockout, in `da.rs`.
 //! - Part 3 17.4 to 17.7 (hash and event sequences, in `sequence.rs`; no HMAC sequences).
 //! - Part 3 12.4 (`TPM2_ReadPublic`, in `keys.rs`) and 16.1 (`TPM2_GetRandom`).
 //! - Part 3 28.5 (`TPM2_EvictControl`, in `keys.rs`): "persistent" is for the life of the process; nothing is written to
@@ -20,7 +21,7 @@
 //! Gaps against those clauses, all deliberate for now:
 //!
 //! - A session only authorizes (`TPM2_PCR_Extend`, `PCR_Event`, `PCR_Reset`, the key commands of `keys.rs`, the NV commands of
-//!   `nv.rs`, those of `hierarchy.rs`, `TPM2_EvictControl` and the sequence commands): elsewhere a sessions tag is
+//!   `nv.rs`, those of `hierarchy.rs` and `da.rs`, `TPM2_EvictControl` and the sequence commands): elsewhere a sessions tag is
 //!   refused with `TPM_RC_AUTH_CONTEXT`,
 //!   although several of those commands allow an audit or encryption session. HMAC sessions are unbound, unsalted and
 //!   SHA-256 only, as are policy and trial sessions; there is no parameter encryption (see `session.rs`).
@@ -28,31 +29,35 @@
 //!   `PolicyOR`, and only a signing key can
 //!   have an `authPolicy`: storage parents, NV indexes, PCRs and the hierarchies take no policy. No policy command
 //!   takes an audit or decrypt session.
-//! - No endorsementAuth, hierarchy policy or `TPM2_HierarchyControl`; a wrong lockoutAuth locks nothing.
+//! - No endorsementAuth, hierarchy policy (so no lockoutPolicy) or `TPM2_HierarchyControl`.
+//! - No clock: dictionary attack recovery happens only as [`Device::time_passed`] says that time has.
 //! - PCR banks cannot be reallocated.
 //! - What `TPM2_Shutdown` saves is held in the `Device` and is lost with it; [`Device::tpm_init`] is the only power cycle.
 //! - `TPM2_GetCapability` answers the algorithms, handles, commands, PCR allocation and a few TPM properties; other
 //!   categories are refused with `TPM_RC_VALUE`.
 //! - No Failure mode, localities or self test.
 
+use core::time::Duration;
+
 use crate::capability::{self, Loaded};
 use crate::codes::{
-    CC_CLEAR, CC_CLEAR_CONTROL, CC_CREATE, CC_CREATE_PRIMARY, CC_EVENT_SEQUENCE_COMPLETE,
-    CC_EVICT_CONTROL, CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_HASH,
-    CC_HASH_SEQUENCE_START, CC_HIERARCHY_CHANGE_AUTH, CC_LOAD, CC_LOAD_EXTERNAL,
-    CC_NV_DEFINE_SPACE, CC_NV_EXTEND, CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_PUBLIC,
-    CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE, CC_NV_WRITE, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ,
-    CC_PCR_RESET, CC_POLICY_AUTH_VALUE, CC_POLICY_COMMAND_CODE, CC_POLICY_GET_DIGEST, CC_POLICY_OR,
-    CC_POLICY_PASSWORD, CC_POLICY_PCR, CC_POLICY_RESTART, CC_READ_PUBLIC, CC_SEQUENCE_COMPLETE,
-    CC_SEQUENCE_UPDATE, CC_SHUTDOWN, CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP,
-    CC_VERIFY_SIGNATURE, HT_SESSIONS, HT_TRANSIENT, RC_AUTH_CONTEXT, RC_AUTH_FAIL, RC_AUTH_MISSING,
-    RC_AUTH_UNAVAILABLE, RC_BAD_AUTH, RC_BAD_TAG, RC_COMMAND_CODE, RC_COMMAND_SIZE, RC_DISABLED,
-    RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_LOCKOUT, RH_NULL, RH_OWNER,
-    RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR, SU_STATE, in_handle,
-    in_parameter, in_session,
+    CC_CLEAR, CC_CLEAR_CONTROL, CC_CREATE, CC_CREATE_PRIMARY, CC_DICTIONARY_ATTACK_LOCK_RESET,
+    CC_DICTIONARY_ATTACK_PARAMETERS, CC_EVENT_SEQUENCE_COMPLETE, CC_EVICT_CONTROL,
+    CC_FLUSH_CONTEXT, CC_GET_CAPABILITY, CC_GET_RANDOM, CC_HASH, CC_HASH_SEQUENCE_START,
+    CC_HIERARCHY_CHANGE_AUTH, CC_LOAD, CC_LOAD_EXTERNAL, CC_NV_DEFINE_SPACE, CC_NV_EXTEND,
+    CC_NV_INCREMENT, CC_NV_READ, CC_NV_READ_PUBLIC, CC_NV_SET_BITS, CC_NV_UNDEFINE_SPACE,
+    CC_NV_WRITE, CC_PCR_EVENT, CC_PCR_EXTEND, CC_PCR_READ, CC_PCR_RESET, CC_POLICY_AUTH_VALUE,
+    CC_POLICY_COMMAND_CODE, CC_POLICY_GET_DIGEST, CC_POLICY_OR, CC_POLICY_PASSWORD, CC_POLICY_PCR,
+    CC_POLICY_RESTART, CC_READ_PUBLIC, CC_SEQUENCE_COMPLETE, CC_SEQUENCE_UPDATE, CC_SHUTDOWN,
+    CC_SIGN, CC_START_AUTH_SESSION, CC_STARTUP, CC_VERIFY_SIGNATURE, HT_SESSIONS, HT_TRANSIENT,
+    RC_AUTH_CONTEXT, RC_AUTH_MISSING, RC_AUTH_UNAVAILABLE, RC_BAD_TAG, RC_COMMAND_CODE,
+    RC_COMMAND_SIZE, RC_DISABLED, RC_INITIALIZE, RC_INSUFFICIENT, RC_SUCCESS, RC_VALUE, RH_LOCKOUT,
+    RH_NULL, RH_OWNER, RH_PLATFORM, ST_NO_SESSIONS, ST_RSP_COMMAND, ST_SESSIONS, SU_CLEAR,
+    SU_STATE, in_handle, in_parameter,
 };
 use crate::commands;
 use crate::crypto::random;
+use crate::da::{Da, Guard};
 use crate::hash;
 use crate::hierarchy::Hierarchies;
 use crate::keys::{Entity, Keys, Output};
@@ -78,8 +83,18 @@ pub struct Device {
     keys: Keys,
     nv: Nv,
     hierarchies: Hierarchies,
+    da: Da,
     /// The PCRs as `TPM2_Shutdown(STATE)` saved them, until a change or a `TPM2_Startup` voids that.
     saved: Option<Pcrs>,
+}
+
+/// What the handles of a command that needs authorization name.
+struct Named {
+    entity: Entity,
+    /// The second handle, or zero.
+    index: u32,
+    /// The entity of a second handle that needs authorization too.
+    sequence: Option<Entity>,
 }
 
 impl Device {
@@ -95,10 +110,20 @@ impl Device {
     /// `TPM2_Startup` that follows, from any `TPM2_Shutdown` before this call: after `Shutdown(STATE)`,
     /// `Startup(STATE)` restores PCR 0 to 15 and the update counter (TPM Resume) and `Startup(CLEAR)` restores only
     /// the counter (TPM Restart); otherwise only `Startup(CLEAR)` is accepted (TPM Reset). Loaded objects and sessions
-    /// never survive. Persistent objects, NV indexes, the owner hierarchy's seed and proof, ownerAuth, lockoutAuth and `TPM2_ClearControl`'s
-    /// flag always do; platformAuth only through a Resume. Nothing is written to disk.
+    /// never survive. Persistent objects, NV indexes, the owner hierarchy's seed and proof, ownerAuth, lockoutAuth,
+    /// `TPM2_ClearControl`'s flag and the dictionary attack counter and settings always do; platformAuth only through a
+    /// Resume. Nothing is written to disk.
     pub fn tpm_init(&mut self) {
         self.started = false;
+    }
+
+    /// Says that the device has been powered for `elapsed` more time, which is all the time there is for it: it reads
+    /// no clock. Failed tries go down, and lockoutAuth comes back, by what has been said here. Time said before
+    /// `TPM2_Startup` counts for nothing, and what has accumulated towards a recovery is lost at the next one.
+    pub fn time_passed(&mut self, elapsed: Duration) {
+        if self.started {
+            self.da.pass(elapsed);
+        }
     }
 
     /// Takes one whole command buffer and returns one whole response buffer.
@@ -118,6 +143,7 @@ impl Device {
             .is_some_and(|saved| !self.pcrs.unchanged_since(saved))
         {
             self.saved = None;
+            self.da.void_shutdown();
         }
         match answer {
             Ok(Reply::Plain(parameters)) => response(ST_NO_SESSIONS, RC_SUCCESS, &parameters),
@@ -126,7 +152,8 @@ impl Device {
         }
     }
 
-    /// The checks after the tag, then the command. A failure changes no state (Part 3 6.2).
+    /// The checks after the tag, then the command. A failure changes no state (Part 3 6.2), but for what a wrong
+    /// `authValue` records (5.6).
     fn dispatch(&mut self, tag: u16, command: &[u8]) -> Result<Reply, u32> {
         let mut rest = command.get(2..).unwrap_or_default();
         let size = take(&mut rest).map(u32::from_be_bytes);
@@ -142,6 +169,8 @@ impl Device {
         if !self.started && code != CC_STARTUP {
             return Err(RC_INITIALIZE);
         }
+        // With the counter turned off there is nothing left to count (Part 4 `DASelfHeal`).
+        self.da.pass(Duration::ZERO);
         if row.authorized {
             return self.authorized(tag, code, rest);
         }
@@ -174,6 +203,8 @@ impl Device {
                     keys: &self.keys,
                     sessions: &self.sessions,
                     nv: &self.nv,
+                    hierarchies: &self.hierarchies,
+                    da: &self.da,
                 },
             ),
             // A row of the table with no arm here.
@@ -188,73 +219,11 @@ impl Device {
         let handle = take(&mut rest)
             .map(u32::from_be_bytes)
             .ok_or(in_handle(RC_INSUFFICIENT, 1))?;
-        let access = match code {
-            CC_NV_UNDEFINE_SPACE => Some(Access::Undefine),
-            CC_NV_WRITE | CC_NV_INCREMENT | CC_NV_SET_BITS | CC_NV_EXTEND => Some(Access::Write),
-            CC_NV_READ => Some(Access::Read),
-            _ => None,
-        };
-        // The second handle of a command that has one.
-        let mut index = 0;
-        let mut sequence = None;
-        let entity = match (code, access) {
-            (_, Some(access)) => {
-                index = take(&mut rest)
-                    .map(u32::from_be_bytes)
-                    .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
-                self.nv.check_handles(handle, index, access)?;
-                // A missing session is said before what the index would allow one (Part 3 5.5, then 5.6).
-                if tag != ST_SESSIONS {
-                    return Err(RC_AUTH_MISSING);
-                }
-                self.nv.entity(handle, index, access, &self.hierarchies)?
-            }
-            // The Name of a PCR is its handle, and its authValue is empty (PTP 1.05 4.6).
-            (CC_PCR_EXTEND | CC_PCR_EVENT | CC_EVENT_SEQUENCE_COMPLETE, _)
-                if handle == RH_NULL || handle < pcr::COUNT =>
-            {
-                if code == CC_EVENT_SEQUENCE_COMPLETE {
-                    index = take(&mut rest)
-                        .map(u32::from_be_bytes)
-                        .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
-                    sequence = Some(self.keys.object_entity(index, 2)?);
-                }
-                Entity {
-                    name: handle.to_be_bytes().to_vec(),
-                    auth: Vec::new(),
-                    policy: None,
-                    user_with_auth: true,
-                }
-            }
-            // TPM2_PCR_Reset takes no null handle.
-            (CC_PCR_RESET, _) if handle < pcr::COUNT => Entity {
-                name: handle.to_be_bytes().to_vec(),
-                auth: Vec::new(),
-                policy: None,
-                user_with_auth: true,
-            },
-            (CC_PCR_EXTEND | CC_PCR_EVENT | CC_PCR_RESET | CC_EVENT_SEQUENCE_COMPLETE, _) => {
-                return Err(in_handle(RC_VALUE, 1));
-            }
-            (CC_CREATE_PRIMARY, _) => self.hierarchies.entity(handle, &[RH_OWNER])?,
-            (CC_EVICT_CONTROL, _) => {
-                let mut entity = self.hierarchies.entity(handle, &[RH_OWNER, RH_PLATFORM])?;
-                index = take(&mut rest)
-                    .map(u32::from_be_bytes)
-                    .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
-                // The object needs no authorization, but its Name is in cpHash (Part 1 18.7).
-                entity.name.extend(self.keys.object_entity(index, 2)?.name);
-                entity
-            }
-            (CC_NV_DEFINE_SPACE, _) => self.hierarchies.entity(handle, &[RH_OWNER, RH_PLATFORM])?,
-            (CC_HIERARCHY_CHANGE_AUTH, _) => self
-                .hierarchies
-                .entity(handle, &[RH_OWNER, RH_PLATFORM, RH_LOCKOUT])?,
-            (CC_CLEAR | CC_CLEAR_CONTROL, _) => self
-                .hierarchies
-                .entity(handle, &[RH_LOCKOUT, RH_PLATFORM])?,
-            _ => self.keys.entity(handle)?,
-        };
+        let Named {
+            entity,
+            index,
+            sequence,
+        } = self.named(tag, code, handle, &mut rest)?;
         if tag != ST_SESSIONS {
             return Err(RC_AUTH_MISSING);
         }
@@ -264,18 +233,9 @@ impl Device {
         }
         let counter = self.pcrs.update_counter();
         let entities: Vec<Entity> = std::iter::once(entity).chain(sequence).collect();
-        let mut authorizations = self
-            .sessions
-            .authorize(&mut rest, code, &entities, counter)
-            // Of the values here only lockoutAuth is one that dictionary attack protection covers (Part 3 25.1), and a
-            // wrong one has a code of its own.
-            .map_err(|e| {
-                if handle == RH_LOCKOUT && e == in_session(RC_BAD_AUTH, 1) {
-                    in_session(RC_AUTH_FAIL, 1)
-                } else {
-                    e
-                }
-            })?;
+        let mut authorizations =
+            self.sessions
+                .authorize(&mut rest, code, &entities, counter, &mut self.da)?;
         let output = self.run_authorized(code, handle, index, rest)?;
         if matches!(code, CC_CLEAR | CC_HIERARCHY_CHANGE_AUTH) {
             if let Some(first) = authorizations.first_mut() {
@@ -295,6 +255,88 @@ impl Device {
             reply.extend_from_slice(&session);
         }
         Ok(Reply::Authorized(reply))
+    }
+
+    /// What the handles of a command that needs authorization name: the entity of the first and, for some, a second
+    /// handle, which `rest` is moved past.
+    fn named(&mut self, tag: u16, code: u32, handle: u32, rest: &mut &[u8]) -> Result<Named, u32> {
+        let access = match code {
+            CC_NV_UNDEFINE_SPACE => Some(Access::Undefine),
+            CC_NV_WRITE | CC_NV_INCREMENT | CC_NV_SET_BITS | CC_NV_EXTEND => Some(Access::Write),
+            CC_NV_READ => Some(Access::Read),
+            _ => None,
+        };
+        // The second handle of a command that has one.
+        let mut index = 0;
+        let mut sequence = None;
+        let entity = match (code, access) {
+            (_, Some(access)) => {
+                index = take(rest)
+                    .map(u32::from_be_bytes)
+                    .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
+                self.nv.check_handles(handle, index, access)?;
+                // A missing session is said before what the index would allow one (Part 3 5.5, then 5.6).
+                if tag != ST_SESSIONS {
+                    return Err(RC_AUTH_MISSING);
+                }
+                self.nv.entity(handle, index, access, &self.hierarchies)?
+            }
+            // The Name of a PCR is its handle, and its authValue is empty (PTP 1.05 4.6).
+            (CC_PCR_EXTEND | CC_PCR_EVENT | CC_EVENT_SEQUENCE_COMPLETE, _)
+                if handle == RH_NULL || handle < pcr::COUNT =>
+            {
+                if code == CC_EVENT_SEQUENCE_COMPLETE {
+                    index = take(rest)
+                        .map(u32::from_be_bytes)
+                        .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
+                    sequence = Some(self.keys.object_entity(index, 2)?);
+                }
+                Entity {
+                    name: handle.to_be_bytes().to_vec(),
+                    auth: Vec::new(),
+                    policy: None,
+                    user_with_auth: true,
+                    guard: Guard::Exempt,
+                }
+            }
+            // TPM2_PCR_Reset takes no null handle.
+            (CC_PCR_RESET, _) if handle < pcr::COUNT => Entity {
+                name: handle.to_be_bytes().to_vec(),
+                auth: Vec::new(),
+                policy: None,
+                user_with_auth: true,
+                guard: Guard::Exempt,
+            },
+            (CC_PCR_EXTEND | CC_PCR_EVENT | CC_PCR_RESET | CC_EVENT_SEQUENCE_COMPLETE, _) => {
+                return Err(in_handle(RC_VALUE, 1));
+            }
+            (CC_CREATE_PRIMARY, _) => self.hierarchies.entity(handle, &[RH_OWNER])?,
+            (CC_EVICT_CONTROL, _) => {
+                let mut entity = self.hierarchies.entity(handle, &[RH_OWNER, RH_PLATFORM])?;
+                index = take(rest)
+                    .map(u32::from_be_bytes)
+                    .ok_or(in_handle(RC_INSUFFICIENT, 2))?;
+                // The object needs no authorization, but its Name is in cpHash (Part 1 18.7).
+                entity.name.extend(self.keys.object_entity(index, 2)?.name);
+                entity
+            }
+            (CC_NV_DEFINE_SPACE, _) => self.hierarchies.entity(handle, &[RH_OWNER, RH_PLATFORM])?,
+            (CC_HIERARCHY_CHANGE_AUTH, _) => self
+                .hierarchies
+                .entity(handle, &[RH_OWNER, RH_PLATFORM, RH_LOCKOUT])?,
+            (CC_CLEAR | CC_CLEAR_CONTROL, _) => self
+                .hierarchies
+                .entity(handle, &[RH_LOCKOUT, RH_PLATFORM])?,
+            (CC_DICTIONARY_ATTACK_LOCK_RESET | CC_DICTIONARY_ATTACK_PARAMETERS, _) => {
+                self.hierarchies.entity(handle, &[RH_LOCKOUT])?
+            }
+            _ => self.keys.entity(handle)?,
+        };
+        Ok(Named {
+            entity,
+            index,
+            sequence,
+        })
     }
 
     /// What an authorized command does, once its session has been accepted.
@@ -327,6 +369,7 @@ impl Device {
                 // platformAuth is part of the saved state, which a change therefore voids (Part 3 24.8 actions).
                 if handle == RH_PLATFORM {
                     self.saved = None;
+                    self.da.void_shutdown();
                 }
                 Output::default()
             }
@@ -336,6 +379,14 @@ impl Device {
             }
             CC_CLEAR => {
                 self.clear(rest)?;
+                Output::default()
+            }
+            CC_DICTIONARY_ATTACK_LOCK_RESET => {
+                self.da.lock_reset(rest)?;
+                Output::default()
+            }
+            CC_DICTIONARY_ATTACK_PARAMETERS => {
+                self.da.set_parameters(rest)?;
                 Output::default()
             }
             CC_NV_WRITE => {
@@ -410,6 +461,7 @@ impl Device {
         self.hierarchies.clear();
         self.keys.clear();
         self.nv.clear();
+        self.da.clear();
         self.pcrs.advance_counter();
         Ok(())
     }
@@ -453,6 +505,7 @@ impl Device {
         }
         self.sessions = Sessions::default();
         self.keys.flush_all();
+        self.da.start_up();
         self.started = true;
         Ok(Vec::new())
     }
@@ -468,6 +521,7 @@ impl Device {
             SU_STATE => Some(self.pcrs.clone()),
             _ => return Err(in_parameter(RC_VALUE, 1)),
         };
+        self.da.shut_down();
         Ok(Vec::new())
     }
 }
