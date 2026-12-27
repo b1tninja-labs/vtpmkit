@@ -196,7 +196,7 @@ fn command_octets(
 }
 
 fn has_handle(number: u32) -> usize {
-    usize::from([CREATE_PRIMARY, LOAD_EXTERNAL, START, HASH_START].contains(&number))
+    usize::from([CREATE_PRIMARY, LOAD, LOAD_EXTERNAL, START, HASH_START].contains(&number))
 }
 
 /// A command with no session.
@@ -1748,4 +1748,430 @@ fn a_bound_policy_session_that_asks_for_the_password_takes_it_with_the_session_k
         );
         assert_eq!(got.map(|_| ()), expected);
     }
+}
+
+// Sealed data objects, `TPM2_Unseal`, `TPM2_ObjectChangeAuth`, `TPM2_StirRandom` and `TPM2_GetTestResult` with these
+// sessions.
+
+const CREATE: u32 = 0x153;
+const LOAD: u32 = 0x157;
+const CHANGE: u32 = 0x150;
+const UNSEAL: u32 = 0x15E;
+const STIR: u32 = 0x146;
+const TEST_RESULT: u32 = 0x17C;
+
+/// A sealed object that its password opens: `fixedTPM`, `fixedParent`, `userWithAuth` and `noDA`.
+const SEALED: u32 = 0x0452;
+const USER_WITH_AUTH: u32 = 0x0040;
+const ADMIN_WITH_POLICY: u32 = 0x0080;
+const DATA: &[u8] = b"the sealed data, long enough to take two blocks of a mask or of CFB";
+
+/// A storage primary with the password "parent": its handle and Name.
+fn storage(device: &mut Device) -> (u32, Vec<u8>) {
+    let mut template = words(&[0x0023, 0x000B]);
+    template.extend_from_slice(&0x0003_0472u32.to_be_bytes());
+    template.extend(words(&[
+        0, 0x0006, 128, 0x0043, 0x0010, 0x0003, 0x0010, 0, 0,
+    ]));
+    let parameters = creation(b"parent", &[], &template);
+    let mut uses = [Use::Pw(&[])];
+    let reply = run(
+        device,
+        CREATE_PRIMARY,
+        &[OWNER],
+        &[],
+        &mut uses,
+        &parameters,
+    )
+    .unwrap();
+    let handle = reply.handles[0];
+    let (_, public) = open(device, READ_PUBLIC, &[handle], &[]).unwrap();
+    (handle, split(split(&public).1).0.to_vec())
+}
+
+fn creation(auth: &[u8], data: &[u8], template: &[u8]) -> Vec<u8> {
+    let sensitive = [sized(auth), sized(data)].concat();
+    [sized(&sensitive), sized(template), sized(&[]), vec![0; 4]].concat()
+}
+
+fn sealed_template(attributes: u32, policy: &[u8]) -> Vec<u8> {
+    let mut template = words(&[0x0008, 0x000B]);
+    template.extend_from_slice(&attributes.to_be_bytes());
+    template.extend(sized(policy));
+    template.extend(words(&[0x0010, 0]));
+    template
+}
+
+struct Object {
+    handle: u32,
+    name: Vec<u8>,
+    public: Vec<u8>,
+}
+
+fn load(device: &mut Device, parent: u32, private: &[u8], public: &[u8]) -> Object {
+    let parameters = [sized(private), sized(public)].concat();
+    let mut uses = [Use::Pw(b"parent")];
+    let reply = run(device, LOAD, &[parent], &[], &mut uses, &parameters).unwrap();
+    Object {
+        handle: reply.handles[0],
+        name: split(&reply.parameters).0.to_vec(),
+        public: public.to_vec(),
+    }
+}
+
+/// A sealed child of `parent` that holds `DATA`.
+fn sealed_object(
+    device: &mut Device,
+    parent: u32,
+    attributes: u32,
+    auth: &[u8],
+    policy: &[u8],
+) -> Object {
+    let parameters = creation(auth, DATA, &sealed_template(attributes, policy));
+    let mut uses = [Use::Pw(b"parent")];
+    let reply = run(device, CREATE, &[parent], &[], &mut uses, &parameters).unwrap();
+    let (private, rest) = split(&reply.parameters);
+    load(device, parent, private, split(rest).0)
+}
+
+/// Loads the private area that `ObjectChangeAuth` answered with and unseals it with `auth`.
+fn opens_with(device: &mut Device, parent: u32, object: &Object, private: &[u8], auth: &[u8]) {
+    open(device, FLUSH, &[], &object.handle.to_be_bytes()).unwrap();
+    let changed = load(device, parent, split(private).0, &object.public);
+    let unsealed = with_password(device, UNSEAL, &[changed.handle], auth, &[]);
+    assert_eq!(unsealed, Ok(sized(DATA)));
+}
+
+#[test]
+fn object_change_auth_encrypts_both_ways_with_the_old_value() {
+    for kind in [CFB, XOR] {
+        let mut device = started();
+        let (parent, parent_name) = storage(&mut device);
+        let object = sealed_object(&mut device, parent, SEALED, b"old", &[]);
+        let mut session = unbound(&mut device, kind);
+        let new = sized(b"the new password");
+        let handles = [object.handle, parent];
+        // cpHash takes both Names, in the order of the handles.
+        for names in [[&parent_name, &object.name], [&object.name, &object.name]] {
+            let mut uses = [Use::Auth {
+                session: &mut session,
+                attributes: CONTINUE | DECRYPT | ENCRYPT,
+                key: b"old",
+                value: b"old",
+            }];
+            let names = [names[0].as_slice(), names[1]];
+            let got = run(&mut device, CHANGE, &handles, &names, &mut uses, &new);
+            assert_eq!(got.map(|_| ()), Err(0x9A2));
+        }
+        let mut uses = [Use::Auth {
+            session: &mut session,
+            attributes: CONTINUE | DECRYPT | ENCRYPT,
+            key: b"old",
+            value: b"old",
+        }];
+        let names: [&[u8]; 2] = [&object.name, &parent_name];
+        let reply = run(&mut device, CHANGE, &handles, &names, &mut uses, &new).unwrap();
+        assert_ne!(reply.sent, new);
+        assert_ne!(reply.received, reply.parameters);
+        opens_with(
+            &mut device,
+            parent,
+            &object,
+            &reply.parameters,
+            b"the new password",
+        );
+    }
+}
+
+#[test]
+fn a_sealed_object_is_created_and_unsealed_without_its_data_in_the_clear() {
+    for kind in [CFB, XOR] {
+        let mut device = started();
+        let (parent, parent_name) = storage(&mut device);
+        let mut session = unbound(&mut device, kind);
+        let template = sealed_template(SEALED, &[]);
+        let parameters = creation(b"old", DATA, &template);
+        let mut uses = [Use::Auth {
+            session: &mut session,
+            attributes: CONTINUE | DECRYPT | ENCRYPT,
+            key: b"parent",
+            value: b"parent",
+        }];
+        let names: [&[u8]; 1] = [&parent_name];
+        let reply = run(
+            &mut device,
+            CREATE,
+            &[parent],
+            &names,
+            &mut uses,
+            &parameters,
+        )
+        .unwrap();
+        assert!(!reply.sent.windows(8).any(|w| w == &DATA[..8]));
+        assert_ne!(reply.received, reply.parameters);
+        let (private, rest) = split(&reply.parameters);
+        let object = load(&mut device, parent, private, split(rest).0);
+
+        let names: [&[u8]; 1] = [&object.name];
+        let mut uses = [Use::Auth {
+            session: &mut session,
+            attributes: CONTINUE | ENCRYPT,
+            key: b"old",
+            value: b"old",
+        }];
+        let reply = run(
+            &mut device,
+            UNSEAL,
+            &[object.handle],
+            &names,
+            &mut uses,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(reply.parameters, sized(DATA));
+        assert_ne!(reply.received, sized(DATA));
+        // Unseal has no parameter to decrypt.
+        let mut uses = [Use::Auth {
+            session: &mut session,
+            attributes: CONTINUE | DECRYPT,
+            key: b"old",
+            value: b"old",
+        }];
+        let none = sized(&[]);
+        let got = run(
+            &mut device,
+            UNSEAL,
+            &[object.handle],
+            &names,
+            &mut uses,
+            &none,
+        );
+        assert_eq!(got.map(|_| ()), Err(0x982));
+    }
+}
+
+#[test]
+fn a_bound_session_takes_the_admin_role_where_user_with_auth_is_clear() {
+    let mut device = started();
+    let (parent, parent_name) = storage(&mut device);
+    for (attributes, admin) in [
+        (SEALED & !USER_WITH_AUTH, Ok(())),
+        (SEALED | ADMIN_WITH_POLICY, Err(0x124)),
+    ] {
+        let object = sealed_object(&mut device, parent, attributes, b"old", &[]);
+        let mut session = bound(&mut device, object.handle, b"old", CFB);
+        let handles = [object.handle, parent];
+        let names: [&[u8]; 2] = [&object.name, &parent_name];
+        let mut uses = [Use::Auth {
+            session: &mut session,
+            attributes: CONTINUE | DECRYPT | ENCRYPT,
+            key: &[],
+            value: b"old",
+        }];
+        let new = sized(b"new");
+        let got = run(&mut device, CHANGE, &handles, &names, &mut uses, &new);
+        match admin {
+            Ok(()) => {
+                let private = got.unwrap().parameters;
+                // Being bound to it does not give the USER role back.
+                let mut uses = [Use::Auth {
+                    session: &mut session,
+                    attributes: CONTINUE,
+                    key: &[],
+                    value: b"old",
+                }];
+                let names: [&[u8]; 1] = [&object.name];
+                let got = run(
+                    &mut device,
+                    UNSEAL,
+                    &[object.handle],
+                    &names,
+                    &mut uses,
+                    &[],
+                );
+                assert_eq!(got.map(|_| ()), Err(0x99D));
+                opens_password_refused(&mut device, parent, &object, &private);
+            }
+            Err(code) => {
+                assert_eq!(got.map(|_| ()), Err(code));
+                open(&mut device, FLUSH, &[], &object.handle.to_be_bytes()).unwrap();
+            }
+        }
+        open(&mut device, FLUSH, &[], &session.handle.to_be_bytes()).unwrap();
+    }
+}
+
+/// The new private area loads; `userWithAuth` is still CLEAR, and only the new value changes it again.
+fn opens_password_refused(device: &mut Device, parent: u32, object: &Object, private: &[u8]) {
+    open(device, FLUSH, &[], &object.handle.to_be_bytes()).unwrap();
+    let changed = load(device, parent, split(private).0, &object.public);
+    let handles = [changed.handle, parent];
+    let again = |device: &mut Device, auth: &[u8]| {
+        with_password(device, CHANGE, &handles, auth, &sized(b"x")).map(|_| ())
+    };
+    assert_eq!(again(device, b"old"), Err(0x9A2));
+    assert_eq!(again(device, b"new"), Ok(()));
+    open(device, FLUSH, &[], &changed.handle.to_be_bytes()).unwrap();
+}
+
+#[test]
+fn a_policy_session_unseals_and_changes_auth_with_encryption() {
+    let mut device = started();
+    let (parent, parent_name) = storage(&mut device);
+    for command in [UNSEAL, CHANGE] {
+        let policy = hash(&[
+            &[0; 32],
+            &POLICY_COMMAND_CODE.to_be_bytes(),
+            &command.to_be_bytes(),
+        ]);
+        // Neither the password of the USER role nor that of the ADMIN role.
+        let attributes = (SEALED & !USER_WITH_AUTH) | ADMIN_WITH_POLICY;
+        let object = sealed_object(&mut device, parent, attributes, b"old", &policy);
+        let mut session = start(&mut device, NULL, &[], 0x01, CFB);
+        let assert = [session.handle.to_be_bytes(), command.to_be_bytes()].concat();
+        open(&mut device, POLICY_COMMAND_CODE, &[], &assert).unwrap();
+        // It does not ask for the authValue, but encrypts with it.
+        let mut uses = [Use::Auth {
+            session: &mut session,
+            attributes: ENCRYPT | if command == CHANGE { DECRYPT } else { 0 },
+            key: &[],
+            value: b"old",
+        }];
+        if command == UNSEAL {
+            let names: [&[u8]; 1] = [&object.name];
+            let reply = run(
+                &mut device,
+                UNSEAL,
+                &[object.handle],
+                &names,
+                &mut uses,
+                &[],
+            );
+            let reply = reply.unwrap();
+            assert_eq!(reply.parameters, sized(DATA));
+            assert_ne!(reply.received, sized(DATA));
+            open(&mut device, FLUSH, &[], &object.handle.to_be_bytes()).unwrap();
+        } else {
+            let handles = [object.handle, parent];
+            let names: [&[u8]; 2] = [&object.name, &parent_name];
+            let new = sized(b"new");
+            let reply = run(&mut device, CHANGE, &handles, &names, &mut uses, &new).unwrap();
+            // adminWithPolicy leaves no password that would show the new value; that the area loads is what is seen.
+            open(&mut device, FLUSH, &[], &object.handle.to_be_bytes()).unwrap();
+            let changed = load(
+                &mut device,
+                parent,
+                split(&reply.parameters).0,
+                &object.public,
+            );
+            open(&mut device, FLUSH, &[], &changed.handle.to_be_bytes()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn only_a_wrong_auth_value_is_counted_for_a_protected_object() {
+    let mut device = started();
+    let (parent, parent_name) = storage(&mut device);
+    // No noDA, and userWithAuth CLEAR.
+    let object = sealed_object(&mut device, parent, 0x0012, b"old", &[]);
+    let handles = [object.handle, parent];
+    let names: [&[u8]; 2] = [&object.name, &parent_name];
+    let new = sized(b"new");
+    let mut session = unbound(&mut device, CFB);
+    // The USER role is refused whatever is known, which is not a guess.
+    let refused = with_password(&mut device, UNSEAL, &[object.handle], b"bad", &[]);
+    assert_eq!(refused, Err(0x99D));
+    assert_eq!(counter(&mut device), 0);
+    for (auth, expected, failed) in [(&b"bad"[..], Err(0x98E), 1), (b"old", Ok(()), 1)] {
+        let mut uses = [Use::Auth {
+            session: &mut session,
+            attributes: CONTINUE | DECRYPT,
+            key: auth,
+            value: auth,
+        }];
+        let got = run(&mut device, CHANGE, &handles, &names, &mut uses, &new);
+        assert_eq!(got.map(|_| ()), expected);
+        assert_eq!(counter(&mut device), failed);
+    }
+    // A bound session with the wrong value has the wrong key, on either use of it.
+    let mut wrong = bound(&mut device, object.handle, b"bad", CFB);
+    let mut uses = [extra(&mut wrong, CONTINUE | DECRYPT)];
+    let got = run(&mut device, STIR, &[], &[], &mut uses, &sized(b"entropy"));
+    assert_eq!(got.map(|_| ()), Err(0x98E));
+    assert_eq!(counter(&mut device), 2);
+}
+
+#[test]
+fn stir_random_is_decrypted_and_the_test_result_encrypted() {
+    for kind in [CFB, XOR] {
+        let mut device = started();
+        change_auth(&mut device, OWNER, &[], b"owner");
+        let mut session = bound(&mut device, OWNER, b"owner", kind);
+        let data = sized(&[0x11; 128]);
+        let mut uses = [extra(&mut session, CONTINUE | DECRYPT)];
+        let reply = run(&mut device, STIR, &[], &[], &mut uses, &data).unwrap();
+        assert_ne!(reply.sent, data);
+        // The length is that of the data, which is all that is not encrypted.
+        let mut uses = [extra(&mut session, CONTINUE | DECRYPT)];
+        let long = sized(&[0x11; 129]);
+        let got = run(&mut device, STIR, &[], &[], &mut uses, &long);
+        assert_eq!(got.map(|_| ()), Err(0x1D5));
+        // outData is empty, so there is nothing to hide and testResult stays readable.
+        let mut uses = [extra(&mut session, CONTINUE | ENCRYPT)];
+        let reply = run(&mut device, TEST_RESULT, &[], &[], &mut uses, &[]).unwrap();
+        assert_eq!(reply.parameters, [0, 0, 0, 0, 0x01, 0x53]);
+        assert_eq!(reply.received, reply.parameters);
+        for (command, attributes) in [(STIR, ENCRYPT), (TEST_RESULT, DECRYPT)] {
+            let mut uses = [extra(&mut session, CONTINUE | attributes)];
+            let got = run(&mut device, command, &[], &[], &mut uses, &data);
+            assert_eq!(got.map(|_| ()), Err(0x982));
+        }
+    }
+}
+
+#[test]
+fn every_truncation_and_octet_change_of_an_encrypted_change_of_auth_is_answered() {
+    let mut device = started();
+    let (parent, _) = storage(&mut device);
+    let object = sealed_object(&mut device, parent, SEALED, b"old", &[]);
+    let session = unbound(&mut device, XOR);
+    // An unbound session has an empty key, so it needs no HMAC next to the password.
+    let auth = [
+        AuthorizationCommand {
+            session_handle: PW,
+            nonce: &[],
+            attributes: 0,
+            hmac: b"old",
+        },
+        AuthorizationCommand {
+            session_handle: session.handle,
+            nonce: &[],
+            attributes: CONTINUE | DECRYPT | ENCRYPT,
+            hmac: &[],
+        },
+    ];
+    let good = command_octets(CHANGE, &[object.handle, parent], &auth, &sized(b"new"));
+    for n in 0..good.len() {
+        let mut cut = good[..n].to_vec();
+        assert!(device.execute(&cut).len() >= 10);
+        if n >= 6 {
+            cut[2..6].copy_from_slice(&u32::try_from(n).unwrap().to_be_bytes());
+            let reply = device.execute(&cut);
+            assert_ne!(reply[6..10], [0; 4], "{n}");
+        }
+    }
+    for n in 0..good.len() {
+        for flip in [0x01, 0x80, 0xFF] {
+            let mut changed = good.clone();
+            changed[n] ^= flip;
+            assert!(device.execute(&changed).len() >= 10);
+        }
+    }
+    // The object is still there. A change may have ended the session, so another stands in.
+    open(&mut device, FLUSH, &[], &session.handle.to_be_bytes()).ok();
+    let again = unbound(&mut device, XOR);
+    assert_eq!(again.handle, session.handle);
+    let reply = device.execute(&good);
+    assert_eq!(reply[6..10], [0; 4]);
 }

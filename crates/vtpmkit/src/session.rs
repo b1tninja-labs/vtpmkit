@@ -11,11 +11,12 @@
 //! Policy sessions (Part 1 19.7, Part 3 11.2, 23.7, 23.17 to 23.19): the assertions are `TPM2_PolicyAuthValue`,
 //! `TPM2_PolicyPassword`, `TPM2_PolicyPCR`, `TPM2_PolicyCommandCode` (23.11) and `TPM2_PolicyOR` (23.6). The first puts the `authValue` into the HMAC key, the second has it sent
 //! in the clear in the `hmac` field; both add the same to the digest and the later one decides. Without either the key
-//! is empty. A policy session authorizes only an entity that has a policy (here an ECC or HMAC signing key) whose `authPolicy` equals
+//! is empty. A policy session authorizes only an entity that has a policy (here an ECC or HMAC signing key or a sealed data object) whose `authPolicy` equals
 //! the session's digest and, after `TPM2_PolicyPCR`, only while the PCR update counter is what it was then. After a use
 //! that keeps it loaded, or `TPM2_PolicyRestart`, it is as new. After `TPM2_PolicyCommandCode` it authorizes only that
 //! command. `TPM2_PolicyOR` replaces the digest alone, if the digest is on its list; a trial session is not asked.
-//! A trial session authorizes nothing. No assertion sets a time or locality, so neither is checked.
+//! A trial session authorizes nothing. For the ADMIN role (`TPM2_ObjectChangeAuth`) a policy session also has to have
+//! run `TPM2_PolicyCommandCode`, and the `authValue` serves without one only if `adminWithPolicy` is CLEAR. No assertion sets a time or locality, so neither is checked.
 //!
 //! `TPM2_PolicySecret` (23.4) takes the authorization of any entity here and extends the digest with its Name and
 //! `policyRef`. A policy session serves as that authorization only if it asks for the `authValue` (`TPM_RC_MODE`). Its

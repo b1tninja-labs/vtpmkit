@@ -24,6 +24,8 @@
 //!   `params.rs`).
 //! - Part 1 19.6, 19.8 and 21 and Part 3 5.5 to 5.7 and 11.1 (bound sessions and parameter encryption, in `session.rs`
 //!   and `param.rs`).
+//! - Part 3 10.1 to 10.4 (self tests and failure mode, in `selftest.rs`), 16.2 and 30.3 (`TPM2_StirRandom`,
+//!   `TPM2_TestParms`, in `params.rs`).
 //! - Part 2 Tables 23, 101, 113 and 119 for layouts; values are in `codes.rs`.
 //!
 //! Gaps against those clauses, all deliberate for now:
@@ -33,8 +35,7 @@
 //!   to encrypt refuses a sessions tag with `TPM_RC_AUTH_CONTEXT`.
 //! - The only policy assertions are `TPM2_PolicyAuthValue`, `PolicyPassword`, `PolicyPCR`, `PolicyCommandCode`,
 //!   `PolicyOR`, `PolicySecret` and `PolicyAuthorize`, and only a signing key or a sealed data object can have an
-//!   `authPolicy`: storage parents, NV indexes, PCRs and the hierarchies take no policy. No policy command takes an
-//!   audit or decrypt session.
+//!   `authPolicy`: storage parents, NV indexes, PCRs and the hierarchies take no policy.
 //! - No endorsementAuth, hierarchy policy (so no lockoutPolicy) or `TPM2_HierarchyControl`.
 //! - No clock: dictionary attack recovery happens only as [`Device::time_passed`] says that time has.
 //! - PCR banks cannot be reallocated.
@@ -792,10 +793,17 @@ mod tests {
         for (code, parameters) in [
             (0x143, &[1][..]),
             (0x17B, &[0, 1]),
+            // StirRandom, Unseal and ObjectChangeAuth.
+            (0x146, &[0, 0]),
+            (0x15E, &[]),
+            (0x150, &[]),
             (0x145, &[0, 0]),
             (0x144, &[0, 0]),
         ] {
-            assert_eq!(send(&mut device, 1, code, parameters), 0x101, "{code:#x}");
+            for tag in [1, 2] {
+                let got = send(&mut device, tag, code, parameters);
+                assert_eq!(got, 0x101, "{code:#x}");
+            }
         }
         let capability = [0, 0, 0, 6, 0, 0, 1, 0, 0, 0, 0, 1];
         assert_eq!(send(&mut device, 1, 0x17A, &capability), 0);
