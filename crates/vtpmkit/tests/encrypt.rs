@@ -2278,12 +2278,12 @@ fn session_key(auth: &[u8], salt: &[u8], nonce_tpm: &[u8], nonce_caller: &[u8]) 
 
 /// The salt and the `encryptedSalt` for the key whose `TPMT_PUBLIC` this is.
 fn salt_for(public: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    salt_with(public, 0)
+    salt_with(public, None).unwrap()
 }
 
-/// The same, leaving `left_out` octets off the front of the ephemeral `x`, which have to be zeros for the point to
-/// stay the same one.
-fn salt_with(public: &[u8], left_out: usize) -> (Vec<u8>, Vec<u8>) {
+/// The same, if the coordinate of the ephemeral point that `short` names, `x` (0) or `y` (1), begins with a zero
+/// octet, which is then left out; otherwise nothing.
+fn salt_with(public: &[u8], short: Option<usize>) -> Option<(Vec<u8>, Vec<u8>)> {
     use ring::agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral};
     use ring::rand::SystemRandom;
 
@@ -2293,9 +2293,12 @@ fn salt_with(public: &[u8], left_out: usize) -> (Vec<u8>, Vec<u8>) {
     let ours = private.compute_public_key().unwrap().as_ref().to_vec();
     let theirs = UnparsedPublicKey::new(&ECDH_P256, [&[4][..], x, y].concat());
     let z = agree_ephemeral(private, &theirs, <[u8]>::to_vec).unwrap();
-    let sent = &ours[1 + left_out..33];
-    let encrypted = [sized(sent), sized(&ours[33..])].concat();
-    (salt_kdfe(&z, sent, x), encrypted)
+    let mut sent = [&ours[1..33], &ours[33..]];
+    if let Some(n) = short {
+        sent[n] = sent[n].strip_prefix(&[0])?;
+    }
+    let encrypted = [sized(sent[0]), sized(sent[1])].concat();
+    Some((salt_kdfe(&z, sent[0], x), encrypted))
 }
 
 fn salted_parameters(encrypted: &[u8], session_type: u8, kind: u8) -> Vec<u8> {
@@ -2661,6 +2664,9 @@ fn a_salt_or_salt_key_that_will_not_do_is_refused() {
     let sequence = open(&mut device, HASH_START, &[], &sequence).unwrap().0[0];
     let got = open(&mut device, START, &[sequence, NULL], &parameters);
     assert_eq!(got, Err(0x19C));
+    // And that is said before an empty salt is.
+    let got = open(&mut device, START, &[sequence, NULL], &empty);
+    assert_eq!(got, Err(0x19C));
     open(&mut device, FLUSH, &[], &sequence.to_be_bytes()).unwrap();
 
     // A handle that names no object is answered for before bind and the parameters.
@@ -2695,6 +2701,9 @@ fn a_sealed_object_is_no_salt_key_and_every_cut_or_changed_start_is_answered() {
     let parameters = salted_parameters(&encrypted, 0, 0);
     let got = open(&mut device, START, &[sealed.handle, NULL], &parameters);
     assert_eq!(got, Err(0x19C));
+    let empty = salted_parameters(&[], 0, 0);
+    let got = open(&mut device, START, &[sealed.handle, NULL], &empty);
+    assert_eq!(got, Err(0x19C));
 
     let good = command_octets(START, &[parent, NULL], &[], &parameters);
     for n in 6..good.len() {
@@ -2717,40 +2726,35 @@ fn a_sealed_object_is_no_salt_key_and_every_cut_or_changed_start_is_answered() {
     }
 }
 
-/// One ephemeral point in 256 has an `x` that begins with a zero octet, which may then be left out. `KDFe` takes `x` as
-/// it was sent, and an octet after the point is refused also where the whole is no longer than a point can be.
+/// One ephemeral point in 256 has an `x`, and one in 256 a `y`, that begins with a zero octet, which may then be left
+/// out. `KDFe` takes `x` as it was sent, and an octet after the point is refused also where the whole is no longer
+/// than a point can be.
 #[test]
 fn a_coordinate_may_leave_out_its_leading_zero() {
     let mut device = started();
     let key = agreement_key(&mut device, &[0x0010]);
-    let (salt, encrypted) = loop {
-        // `salt_with` drops the octet whatever it is; it is looked at here, in the whole point.
-        let (salt, encrypted) = salt_with(&key.public, 1);
-        let x = split(&encrypted).0;
-        // With the zero put back the point is on the curve, which it is by chance in no other case.
-        let padded = [sized(&[&[0][..], x].concat()), split(&encrypted).1.to_vec()].concat();
-        let parameters = salted_parameters(&padded, 0, 0);
-        if let Ok((handles, _)) = open(&mut device, START, &[key.handle, NULL], &parameters) {
-            open(&mut device, FLUSH, &[], &handles[0].to_be_bytes()).unwrap();
-            break (salt, encrypted);
-        }
-    };
-    let over = [encrypted.clone(), vec![0]].concat();
-    assert_eq!(over.len(), 68);
-    let parameters = salted_parameters(&over, 0, 0);
-    let got = open(&mut device, START, &[key.handle, NULL], &parameters);
-    assert_eq!(got, Err(0x2C4));
-    let parameters = salted_parameters(&encrypted, 0, CFB);
-    let (handles, reply) = open(&mut device, START, &[key.handle, NULL], &parameters).unwrap();
-    let nonce_tpm = split(&reply).0.to_vec();
-    let mut session = Session {
-        handle: handles[0],
-        key: session_key(&[], &salt, &nonce_tpm, &[0x5A; 16]),
-        nonce_tpm,
-        nonce_caller: vec![0x5A; 16],
-        kind: CFB,
-        count: 0,
-    };
-    let mut uses = [extra(&mut session, CONTINUE | ENCRYPT)];
-    run(&mut device, RANDOM, &[], &[], &mut uses, &words(&[32])).unwrap();
+    for which in [0, 1] {
+        // Ten thousand points without such a coordinate do not happen.
+        let (salt, encrypted) = (0..10_000)
+            .find_map(|_| salt_with(&key.public, Some(which)))
+            .unwrap();
+        assert_eq!(encrypted.len(), 67);
+        let over = [encrypted.clone(), vec![0]].concat();
+        let parameters = salted_parameters(&over, 0, 0);
+        let got = open(&mut device, START, &[key.handle, NULL], &parameters);
+        assert_eq!(got, Err(0x2C4));
+        let parameters = salted_parameters(&encrypted, 0, CFB);
+        let (handles, reply) = open(&mut device, START, &[key.handle, NULL], &parameters).unwrap();
+        let nonce_tpm = split(&reply).0.to_vec();
+        let mut session = Session {
+            handle: handles[0],
+            key: session_key(&[], &salt, &nonce_tpm, &[0x5A; 16]),
+            nonce_tpm,
+            nonce_caller: vec![0x5A; 16],
+            kind: CFB,
+            count: 0,
+        };
+        let mut uses = [extra(&mut session, CONTINUE | ENCRYPT)];
+        run(&mut device, RANDOM, &[], &[], &mut uses, &words(&[32])).unwrap();
+    }
 }
